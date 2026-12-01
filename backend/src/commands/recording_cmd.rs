@@ -22,6 +22,8 @@ pub struct RecordingFile {
     pub group_started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_index: Option<u8>,
+    pub session_id: Option<String>,
+    pub session_part: Option<u64>,
     pub is_recording: bool,
     pub record_duration_secs: Option<u64>,
     pub video_duration_secs: Option<u64>,
@@ -84,7 +86,9 @@ fn collect_from_meta(
 
         if path.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with('.') || merging.contains(&path) {
+            if name.starts_with('.') || merging.contains(&path)
+                || crate::recording::highlights::is_highlight_directory(&path)
+            {
                 continue;
             }
             collect_from_meta(&path, files, sessions, merging, merge_format)?;
@@ -109,10 +113,18 @@ fn collect_from_meta(
                 None => continue,
             };
 
-            let video_path = path
-                .parent()
-                .unwrap_or(dir)
-                .join(format!("{}.{}", stem, merge_format));
+            let mut video_path = path.with_file_name(format!("{stem}.{merge_format}"));
+            if !video_path.is_file() {
+                for extension in ["mp4", "mkv", "ts"] {
+                    let candidate = video_path.with_extension(extension);
+                    if candidate.is_file() {
+                        video_path = candidate;
+                        break;
+                    }
+                }
+            }
+            let timeline = crate::recording::highlights::Timeline::from_video(&video_path)
+                .or_else(|| crate::recording::highlights::Timeline::for_directory(&video_path.with_extension("")));
 
             if video_path.exists() {
                 let actual_size = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0);
@@ -126,12 +138,14 @@ fn collect_from_meta(
                 };
 
                 files.push(RecordingFile {
-                    name: format!("{}.{}", stem, merge_format),
+                    name: video_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                     path: video_path.to_string_lossy().to_string(),
                     size_bytes: effective_size,
                     started_at: meta.started_at,
                     group_started_at: meta.group_started_at,
                     part_index: meta.part_index,
+                    session_id: timeline.as_ref().map(|t| t.session.clone()),
+                    session_part: timeline.as_ref().map(|t| t.part),
                     is_recording: false,
                     record_duration_secs: None,
                     video_duration_secs: meta.video_duration_secs,
@@ -152,12 +166,14 @@ fn collect_from_meta(
                         crate::recording::recorder::dir_size_bytes(&session_dir).unwrap_or(0);
 
                     files.push(RecordingFile {
-                        name: format!("{}.{}", stem, merge_format),
+                        name: video_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                         path: video_path.to_string_lossy().to_string(),
                         size_bytes,
                         started_at: local.to_rfc3339(),
                         group_started_at: meta.group_started_at,
                         part_index: meta.part_index,
+                    session_id: timeline.as_ref().map(|t| t.session.clone()),
+                    session_part: timeline.as_ref().map(|t| t.part),
                         is_recording: true,
                         record_duration_secs: Some(elapsed),
                         video_duration_secs: None,
@@ -167,12 +183,14 @@ fn collect_from_meta(
                     });
                 } else {
                     files.push(RecordingFile {
-                        name: format!("{}.{}", stem, merge_format),
+                        name: video_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                         path: video_path.to_string_lossy().to_string(),
                         size_bytes: meta.size_bytes,
                         started_at: meta.started_at,
                     group_started_at: meta.group_started_at,
                     part_index: meta.part_index,
+                    session_id: timeline.as_ref().map(|t| t.session.clone()),
+                    session_part: timeline.as_ref().map(|t| t.part),
                         is_recording: false,
                         record_duration_secs: None,
                         video_duration_secs: None,

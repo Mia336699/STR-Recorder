@@ -27,6 +27,7 @@ pub struct HlsSegment {
     pub sequence: u32,
     /// Media duration declared by EXTINF, in seconds.
     pub duration_secs: f64,
+    pub discontinuity: bool,
 }
 
 /// 解析 HLS m3u8 播放列表，返回分片列表和 fMP4 初始化段 URL。
@@ -71,6 +72,7 @@ pub fn parse_playlist(
     let mut mp4_header_url = None;
     let mut current_pkey: Option<&str> = None;
     let mut duration_secs = 0.0;
+    let mut discontinuity = false;
 
     let lines: Vec<&str> = playlist.lines().collect();
 
@@ -93,6 +95,7 @@ pub fn parse_playlist(
         {
             return Err(AppError::Other("Byte-range HLS is not supported".into()));
         }
+        if line == "#EXT-X-DISCONTINUITY" { discontinuity = true; }
         if let Some(value) = line.strip_prefix("#EXTINF:") {
             duration_secs = value
                 .split(',')
@@ -171,7 +174,9 @@ pub fn parse_playlist(
             url,
             sequence,
             duration_secs,
+            discontinuity,
         });
+        discontinuity = false;
         duration_secs = 0.0;
     }
 

@@ -148,6 +148,7 @@ watch(
 	() => [
 		form.poll_interval_secs,
 		form.auto_record,
+		form.auto_highlights,
 		form.max_concurrent,
 		form.max_recording_duration_secs,
 		form.merge_format,
@@ -448,6 +449,9 @@ function date(value: string | null) {
 				</section>
 				<section v-else-if="pane === 'recording'" class="settings-section">
 					<h2>{{ t("ui.recordingSettings") }}</h2>
+                    <SettingsField id="auto-highlights" :label="t('highlights.auto')" :hint="t('highlights.autoHint')">
+                        <Switch id="auto-highlights" v-model="form.auto_highlights" />
+                    </SettingsField>
 					<SettingsField
 						id="output-dir"
 						:label="t('settings.outputDir.label')"

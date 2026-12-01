@@ -1,7 +1,10 @@
 import { zhUI } from "./ui";
 export default {
+ clips: {"mode": "录完后生成精选", "switching": "正在保存设置…", "stopping": "正在停止录制…"},
+ highlights: {"generate": "生成精选", "regenerate": "重新生成精选", "retry": "重试精选", "mergeFailed": "合并失败，分片已保留", "retryMerge": "重试合并", "filterProtected": "受保护的原录像和仅预览的短片会保留，并继续执行后续模块。", "runningCount": "正在生成精选 {count}", "queuedCount": "排队 {count}", "auto": "自动生成精选", "autoHint": "每累计实录 1 小时或确认下播后更新本场精选。30 分钟内返场仍归同一场。","title": "精选视频", "play": "播放精选", "waiting": "精选排队中", "analysis": "正在分析", "export": "正在导出", "empty": "未发现命中", "failed": "精选失败，可重试", "done": "精选已完成"},
  ui: zhUI,
     livePreview: {
+        volume: "音量",
         pinWindow: "窗口置顶", unpinWindow: "取消置顶", pinFailed: "无法更改窗口置顶，请重试。", unpinFailed: "未能取消窗口置顶，请重新打开放大播放后重试。",
         fullscreen: "窗口内放大", exitFullscreen: "退出放大",
         open: "点击观看直播", close: "关闭观看", connecting: "连接直播中…", buffering: "正在缓冲…", retrying: "连接中断，正在重试…", error: "无法播放直播，点击重试", live: "直播预览", mute: "静音", unmute: "打开声音（其他房间自动静音）",
@@ -51,7 +54,7 @@ export default {
 		addFirst: "添加第一个主播",
 		remove: {
 			title: "移除主播",
-			message: "确定要移除 {username} 吗？相关录制文件也会被删除。",
+			message: "确定要移除 {username} 吗？",
 			confirm: "移除",
 			done: "已移除 {username}",
 		},
@@ -61,7 +64,7 @@ export default {
 		},
 		stop: {
 			title: "停止录制",
-			message: "确定要停止录制 {username} 吗？",
+			message: "确定要停止录制 {username} 吗？这也会关闭该房间的自动录制。",
 			confirm: "停止",
 			done: "已停止录制 {username}",
 		},

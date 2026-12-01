@@ -135,6 +135,10 @@ pub fn run() {
             commands::sync_mouflon_keys,
             // Recordings
             commands::list_recordings,
+            commands::list_highlights,
+            commands::generate_highlights,
+            commands::regenerate_show_highlights,
+            commands::retry_recording_merge,
             commands::get_merging_dirs,
             commands::delete_recording,
             commands::open_recording,
@@ -401,6 +405,8 @@ async fn setup_app(app_handle: tauri::AppHandle) {
                 &emitter_blocking,
                 &recorder_blocking,
             );
+            recorder_blocking.migrate_highlight_exports(&emitter_blocking);
+            recorder_blocking.refresh_highlights(&emitter_blocking);
             startup_done.store(true, Ordering::SeqCst);
         });
         // 注意：此处不 .await，让合并在后台异步进行

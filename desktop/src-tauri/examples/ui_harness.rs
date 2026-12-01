@@ -90,6 +90,8 @@ fn main(){
             commands::sync_mouflon_keys,
             // Recordings
             commands::list_recordings,
+            commands::list_highlights,
+            commands::generate_highlights,
             commands::get_merging_dirs,
             commands::delete_recording,
             commands::open_recording,

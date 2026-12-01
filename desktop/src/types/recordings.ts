@@ -27,6 +27,7 @@ export type RecordingStatus =
 	| "recording"
 	| "merging_waiting"
 	| "merging"
+	| "merge_error"
 	| "pp_waiting"
 	| "pp_running"
 	| "pp_error"
@@ -44,6 +45,8 @@ export interface RecordingFile {
 	started_at: string;
 	group_started_at?: string | null;
 	part_index?: number | null;
+	session_id?: string | null;
+	session_part?: number | null;
 	/** 是否正在录制 / Whether currently recording */
 	is_recording: boolean;
 	/** 已录制时长（秒），录制中时实时更新 / Recorded duration (seconds), updated in real-time while recording */

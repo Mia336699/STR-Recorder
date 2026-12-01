@@ -1,7 +1,10 @@
 import { enUI } from "./ui";
 export default {
+ clips: {"mode": "Generate highlights after recording", "switching": "Saving setting…", "stopping": "Stopping recording…"},
+ highlights: {"generate": "Generate highlights", "regenerate": "Regenerate highlights", "retry": "Retry highlights", "mergeFailed": "Merge failed. Segments preserved.", "retryMerge": "Retry merge", "filterProtected": "Protected originals and clips in dry-run mode are kept and passed to later modules.", "runningCount": "Generating highlights {count}", "queuedCount": "Queued {count}", "auto": "Automatically generate highlights", "autoHint": "Updates after each recorded hour and when the stream ends. Streams resuming within 30 minutes stay in the same broadcast.","title": "Highlights", "play": "Play highlights", "waiting": "Highlights queued", "analysis": "Analyzing", "export": "Exporting", "empty": "No matches found", "failed": "Highlights failed. Retry available.", "done": "Highlights ready"},
  ui: enUI,
     livePreview: {
+        volume: "Volume",
         pinWindow: "Keep window on top", unpinWindow: "Stop keeping window on top", pinFailed: "Could not change the window level. Try again.", unpinFailed: "Could not clear always on top. Open the expanded view again to retry.",
         fullscreen: "Expand in window", exitFullscreen: "Exit expanded view",
         open: "Watch live", close: "Close live preview", connecting: "Connecting…", buffering: "Buffering…", retrying: "Connection interrupted, retrying…", error: "Unable to play. Click to retry", live: "LIVE PREVIEW", mute: "Mute", unmute: "Unmute (mute other rooms)",
@@ -51,7 +54,7 @@ export default {
 		addFirst: "Add your first streamer",
 		remove: {
 			title: "Remove Streamer",
-			message: "Are you sure you want to remove {username}? Related recording files will also be deleted.",
+			message: "Remove {username} from your tracked rooms?",
 			confirm: "Remove",
 			done: "Removed {username}",
 		},
@@ -61,7 +64,7 @@ export default {
 		},
 		stop: {
 			title: "Stop Recording",
-			message: "Are you sure you want to stop recording {username}?",
+			message: "Stop recording {username}? This also turns off automatic recording for this room.",
 			confirm: "Stop",
 			done: "Stopped recording {username}",
 		},

@@ -1,6 +1,6 @@
 {
   "productName": "STR Recorder",
-  "version": "0.3.11",
+  "version": "0.3.21",
   "identifier": "com.mia.str-recorder",
   "build": {
     "beforeDevCommand": "npm run dev",

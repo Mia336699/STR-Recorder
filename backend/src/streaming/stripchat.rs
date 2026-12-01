@@ -112,6 +112,20 @@ pub struct StreamInfo {
     pub audio_playlist_url: Option<String>,
 }
 
+impl StreamInfo {
+    /// Unknown states and unavailable public playlists are not proof that a broadcast ended.
+    pub(crate) fn confirmed_presence(&self) -> Option<bool> {
+        if self.is_online {
+            Some(true)
+        } else if self.status == "离线" {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+
 /// Stripchat API 客户端，封装 API 请求和 CDN 分片下载。
 /// Stripchat API client wrapping API requests and CDN segment downloads.
 pub struct StripchatApi {

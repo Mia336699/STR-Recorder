@@ -16,8 +16,6 @@ onBeforeUnmount(() => { void livePreviews.stopAll(); });
 	import { useStreamersStore } from "../stores/streamers";
 	import type { StreamerEntry } from "../stores/streamers";
 	import { useNotify } from "../composables/useNotify";
-	import { useMergingStore } from "../stores/merging";
-	import { usePpStatusStore } from "../stores/ppStatus";
 	import { Search, LayoutGrid, Plus } from "@lucide/vue";
 	import { matchesRoom, compareRooms, type RoomFilter } from "@/lib/rooms";
 	import StreamerCard from "../components/StreamerCard.vue";
@@ -26,8 +24,6 @@ onBeforeUnmount(() => { void livePreviews.stopAll(); });
 	import { useI18n } from "vue-i18n";
 
 	const store = useStreamersStore();
-	const mergingStore = useMergingStore();
-	const ppStatusStore = usePpStatusStore();
 	const { toast, confirm } = useNotify();
 	const { t } = useI18n();
 	/** 是否显示添加主播对话框 / Whether to show the add streamer dialog */
@@ -49,15 +45,6 @@ onBeforeUnmount(() => { void livePreviews.stopAll(); });
 		await store.fetchStreamers();
 	});
 
-	/**
-	 * 处理移除主播操作，先弹出确认对话框。
-	 * 删除前取消该主播所有正在进行的后处理任务，并清理合并队列状态。
-	 *
-	 * Handle remove streamer action with confirmation dialog.
-	 * Cancels all in-progress post-processing tasks and clears merge queue state before removal.
-	 *
-	 * @param username - 主播用户名 / Streamer username
-	 */
 	async function handleRemove(username: string) {
 		const ok = await confirm({
 			title: t("home.remove.title"),
@@ -67,10 +54,6 @@ onBeforeUnmount(() => { void livePreviews.stopAll(); });
 		});
 		if (!ok) return;
 		try {
-			// 取消并清理该主播的后处理任务 / Cancel and clear post-processing tasks for this streamer
-			await ppStatusStore.cancelAndClearForUsername(username);
-			// 清理该主播的合并队列状态 / Clear merge queue state for this streamer
-			mergingStore.clearMergingForUsername(username);
 			await store.removeStreamer(username);
 			toast(t("home.remove.done", { username }), "success");
 		} catch (e) {
@@ -93,35 +76,13 @@ onBeforeUnmount(() => { void livePreviews.stopAll(); });
 		}
 	}
 
-	/**
-	 * 处理自动录制开关切换。
-	 * 若开启自动录制且主播当前可录制但未在录制，则立即开始录制。
-	 *
-	 * Handle auto-record toggle.
-	 * If enabled and streamer is currently recordable but not recording, start recording immediately.
-	 *
-	 * @param username - 主播用户名 / Streamer username
-	 * @param streamer - 主播数据对象 / Streamer data object
-	 * @param enabled - 是否开启自动录制 / Whether to enable auto-record
-	 */
-	async function handleToggleAuto(
-		username: string,
-		streamer: StreamerEntry,
-		enabled: boolean,
-	) {
-        if (enabled && streamer.is_recordable && !streamer.is_recording) {
-            if (!await confirm({title:t("ui.enableAuto"), message:t("ui.enableAutoHint"), confirmText:t("ui.auto")})) return;
+    async function handleToggleAuto(username: string, enabled: boolean) {
+        try {
+            await store.setAutoRecord(username, enabled);
+        } catch (error) {
+            toast(String(error), "error");
         }
-		try {
-			await store.setAutoRecord(username, enabled);
-			if (enabled && streamer.is_recordable && !streamer.is_recording) {
-				await store.startRecording(username);
-				toast(t("home.start.autoStarted", { username }), "success");
-			}
-		} catch (e) {
-			toast(String(e), "error");
-		}
-	}
+    }
 
 	/**
 	 * 处理停止录制操作，先弹出确认对话框。
@@ -161,7 +122,7 @@ onBeforeUnmount(() => { void livePreviews.stopAll(); });
     <template v-else>
       <div class="room-grid" :class="{compact, 'watch-grid':filter === 'watching' && !compact}">
         <!-- Keep filtered cards mounted: filtering must not stop active previews. -->
-        <StreamerCard v-for="s in sorted" v-show="visible(s)" :key="s.username" :streamer="s" @remove="handleRemove(s.username)" @toggle-auto="handleToggleAuto(s.username,s,$event)" @start="handleStart(s.username)" @stop="handleStop(s.username)" />
+        <StreamerCard v-for="s in sorted" v-show="visible(s)" :key="s.username" :streamer="s" :stopping="store.stoppingSet.has(s.username)" @remove="handleRemove(s.username)" @toggle-auto="handleToggleAuto(s.username,$event)" @start="handleStart(s.username)" @stop="handleStop(s.username)" />
       </div>
       <div v-if="!hasMatches" class="empty-state"><Search /><h2>{{ t('ui.noMatch') }}</h2><p>{{ t('ui.noMatchHint') }}</p><Button variant="outline" @click="clearFilters">{{ t('ui.clearFilters') }}</Button></div>
       <footer class="page-note"><span>{{ t('ui.stale') }}</span><span>{{ t('ui.previewHint') }}</span></footer>

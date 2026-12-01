@@ -130,6 +130,7 @@ pub fn build_router(state: ServerState) -> Router {
         )
         .route("/api/disk-space", get(get_disk_space_handler))
         .route("/api/recordings", get(list_recordings))
+        .route("/api/recordings/highlights", get(list_highlights).post(generate_highlights))
         .route("/api/recordings/merging", get(get_merging_dirs_handler))
         .route("/api/recordings/delete", post(delete_recording))
         .route("/api/recordings/open", post(open_recording))
@@ -209,6 +210,7 @@ async fn list_streamers(AxumState(s): AxumState<ServerState>) -> ApiResult<serde
             serde_json::json!({
                 "username": st.username,
                 "auto_record": st.auto_record,
+
                 "added_at": st.added_at,
                 "is_online": status.as_ref().map(|s| s.is_online).unwrap_or(false),
                 "is_recording": s.recorder.is_recording(&st.username),
@@ -264,18 +266,7 @@ async fn remove_streamer(
     AxumState(s): AxumState<ServerState>,
     Path(name): Path<String>,
 ) -> ApiResult<serde_json::Value> {
-    if s.recorder.is_recording(&name) {
-        s.recorder
-            .stop_recording(&name)
-            .await
-            .map_err(ApiError::from)?;
-    }
-    let settings = s.app_state.get_settings();
-    let dir = std::path::PathBuf::from(&settings.output_dir).join(&name);
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    s.app_state.remove_streamer(&name).map_err(ApiError::from)?;
+    s.recorder.untrack_room(&name).await.map_err(ApiError::from)?;
     s.emitter
         .emit("streamer-removed", &serde_json::json!({ "username": name }));
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -382,9 +373,8 @@ async fn save_settings(
     AxumState(s): AxumState<ServerState>,
     Json(new_settings): Json<crate::config::settings::Settings>,
 ) -> ApiResult<serde_json::Value> {
-    s.app_state
-        .update_settings(new_settings)
-        .map_err(ApiError::from)?;
+    s.recorder.update_settings(new_settings).await.map_err(ApiError::from)?;
+    s.recorder.refresh_highlights(&s.emitter);
     s.emitter
         .emit("settings-updated", &s.app_state.get_settings());
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -500,6 +490,22 @@ async fn get_disk_space_handler(
     .await
     .map_err(|e| ApiError(e.to_string()))??;
     Ok(Json(serde_json::to_value(result).unwrap()))
+}
+
+async fn list_highlights(AxumState(s): AxumState<ServerState>) -> Json<Vec<crate::recording::highlights::Job>> {
+    Json(s.recorder.list_highlights())
+}
+
+#[derive(Deserialize)]
+struct HighlightsBody {
+    paths: Vec<std::path::PathBuf>,
+}
+
+async fn generate_highlights(
+    AxumState(s): AxumState<ServerState>, Json(body): Json<HighlightsBody>,
+) -> ApiResult<serde_json::Value> {
+    s.recorder.generate_highlights(body.paths, s.emitter.clone()).map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 async fn list_recordings(AxumState(s): AxumState<ServerState>) -> ApiResult<serde_json::Value> {
@@ -886,6 +892,8 @@ pub async fn run_server(port: u16) {
             // 扫描并补写缺失的 meta 文件
             // Scan and write missing meta files
             crate::recording::meta::startup_ensure_meta_files(&output_dir, &merge_format);
+            recorder_clone.migrate_highlight_exports(&emitter_clone);
+            recorder_clone.refresh_highlights(&emitter_clone);
         });
     }
 

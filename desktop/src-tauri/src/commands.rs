@@ -49,6 +49,7 @@ pub async fn list_streamers(state: State<'_, DesktopState>) -> CmdResult<serde_j
             serde_json::json!({
                 "username": s.username,
                 "auto_record": s.auto_record,
+
                 "added_at": s.added_at,
                 "is_online": status.as_ref().map(|st| st.is_online).unwrap_or(false),
                 "is_recording": state.recorder.is_recording(&s.username),
@@ -95,16 +96,9 @@ pub async fn remove_streamer(
     username: String,
     state: State<'_, DesktopState>,
 ) -> CmdResult<serde_json::Value> {
+    stripchat_recorder_lib::commands::streamer_cmd::remove_streamer(username.clone(), &state.app_state, &state.recorder)
+        .await.map_err(map_err)?;
     if let Some(previews) = &state.previews { previews.stop_username(&username).await; }
-    if state.recorder.is_recording(&username) {
-        state.recorder.stop_recording(&username).await.map_err(map_err)?;
-    }
-    let settings = state.app_state.get_settings();
-    let dir = std::path::PathBuf::from(&settings.output_dir).join(&username);
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    state.app_state.remove_streamer(&username).map_err(map_err)?;
     state.emitter.emit("streamer-removed", &serde_json::json!({ "username": username }));
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -120,6 +114,11 @@ pub async fn set_auto_record(
         "auto-record-changed",
         &serde_json::json!({ "username": username, "enabled": enabled }),
     );
+    if enabled {
+        let monitor = Arc::clone(&state.monitor);
+        let emitter = Arc::clone(&state.emitter);
+        tokio::spawn(async move { monitor.try_start_pending_with_emitter(&emitter).await; });
+    }
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -201,7 +200,13 @@ pub async fn save_settings_cmd(
     new_settings: Settings,
     state: State<'_, DesktopState>,
 ) -> CmdResult<serde_json::Value> {
-    state.app_state.update_settings(new_settings).map_err(map_err)?;
+    if new_settings.output_dir != state.app_state.get_settings().output_dir
+        && !state.startup_done.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("请等启动时的录像恢复完成后再更换录制目录。".into());
+    }
+    state.recorder.update_settings(new_settings).await.map_err(map_err)?;
+    state.recorder.refresh_highlights(&state.emitter);
     state.emitter.emit("settings-updated", &state.app_state.get_settings());
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -268,6 +273,29 @@ pub async fn sync_mouflon_keys(state: State<'_, DesktopState>) -> CmdResult<serd
 }
 
 // ─── Recordings ───────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn list_highlights(state: State<'_, DesktopState>) -> CmdResult<Vec<stripchat_recorder_lib::recording::highlights::Job>> {
+    Ok(state.recorder.list_highlights())
+}
+
+#[tauri::command]
+pub async fn generate_highlights(paths: Vec<std::path::PathBuf>, state: State<'_, DesktopState>) -> CmdResult<()> {
+    state.recorder.generate_highlights(paths, state.emitter.clone()).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn retry_recording_merge(path: std::path::PathBuf, state: State<'_, DesktopState>) -> CmdResult<()> {
+    if !state.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("请等启动恢复完成后再重试。".into());
+    }
+    state.recorder.retry_merge(&path, state.emitter.clone()).await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn regenerate_show_highlights(source: std::path::PathBuf, state: State<'_, DesktopState>) -> CmdResult<()> {
+    state.recorder.regenerate_show(source, state.emitter.clone()).await.map_err(map_err)
+}
 
 #[tauri::command]
 pub async fn list_recordings(state: State<'_, DesktopState>) -> CmdResult<serde_json::Value> {

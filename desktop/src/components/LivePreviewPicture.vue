@@ -16,7 +16,10 @@ const image = useFastThumbnail(computed(() => props.thumbnail));
 const failed = ref(false);
 watch(image, () => { failed.value = false; });
 const displayName = computed(() => props.username.replace(/^chaturbate~/, ""));
-const muted = computed(() => previews.audible.value !== props.username);
+const volume = ref(100);
+let lastNonzeroVolume = volume.value;
+const hasSound = computed(() => previews.audible.value === props.username);
+const muted = computed(() => !hasSound.value || volume.value === 0);
 const video = ref<HTMLVideoElement | null>(null);
 const playing = ref(false);
 const buffering = ref(false);
@@ -82,19 +85,31 @@ watch(src, () => {
   playing.value = false;
   buffering.value = false;
 }, { flush: "sync" });
-watch(muted, value => { if (video.value) video.value.muted = value; }, { flush: "sync" });
+watch([video, muted, volume], ([element, isMuted, level]) => {
+  if (!element) return;
+  element.volume = level / 100;
+  element.muted = isMuted;
+}, { flush: "sync" });
 watch(() => props.playable, playable => { if (!playable && entry.value) void previews.stop(props.username); });
 function toggle() {
   if (entry.value && entry.value.state !== "error") void previews.stop(props.username);
   else if (props.playable) void previews.start(props.username);
 }
 function sound() {
-  previews.toggleSound(props.username);
-  if (video.value) {
-    video.value.muted = muted.value;
-    void video.value.play().catch(() => {});
-  }
+  const wasMuted = muted.value;
+  if (wasMuted && volume.value === 0) volume.value = lastNonzeroVolume;
+  if (!wasMuted || !hasSound.value) previews.toggleSound(props.username);
+  if (wasMuted) void video.value?.play().catch(() => {});
 }
+
+function adjustVolume(event: Event) {
+  volume.value = (event.target as HTMLInputElement).valueAsNumber;
+}
+
+function rememberVolume() {
+  if (volume.value > 0) lastNonzeroVolume = volume.value;
+}
+
 function playbackError(event: Event) {
   const element = event.target as HTMLVideoElement;
   const current = entry.value;
@@ -134,9 +149,18 @@ onBeforeUnmount(() => {
       <template v-if="entry && entry.state !== 'error'">
         <span class="absolute top-2 left-2 bg-black/60 text-white text-[10px] rounded px-1.5 py-0.5 pointer-events-none">{{ t('livePreview.live') }}</span>
         <div class="absolute right-2 bottom-2 z-20 flex gap-1" @click.stop>
-          <button type="button" class="rounded bg-black/65 text-white p-2" :title="muted ? t('livePreview.unmute') : t('livePreview.mute')" :aria-label="muted ? t('livePreview.unmute') : t('livePreview.mute')" :disabled="!src" @click.stop="sound">
-            <VolumeX v-if="muted" class="size-4" /><Volume2 v-else class="size-4" />
-          </button>
+          <div class="flex items-center gap-1 rounded bg-black/65 pr-2 text-white">
+            <button type="button" class="rounded p-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+              :title="muted ? t('livePreview.unmute') : t('livePreview.mute')"
+              :aria-label="muted ? t('livePreview.unmute') : t('livePreview.mute')" :disabled="!src" @click="sound">
+              <VolumeX v-if="muted" class="size-4" /><Volume2 v-else class="size-4" />
+            </button>
+            <input type="range" min="0" max="100" step="1" :value="volume"
+              class="h-5 cursor-pointer accent-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:opacity-50"
+              :class="expanded ? 'w-24' : 'w-11'" :disabled="!src" :aria-label="`${displayName} · ${t('livePreview.volume')}`"
+              :aria-valuetext="`${volume}%`" @input="adjustVolume" @change="rememberVolume" />
+            <span aria-hidden="true" class="w-8 shrink-0 text-right text-[10px] tabular-nums">{{ volume }}%</span>
+          </div>
           <button v-if="expanded" type="button"
             class="rounded bg-black/65 text-white p-2 aria-pressed:bg-white aria-pressed:text-black disabled:opacity-60"
             :aria-pressed="pinned" :disabled="pending"

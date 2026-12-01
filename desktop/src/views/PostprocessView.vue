@@ -348,6 +348,7 @@ const nodesWithInfo = computed(() =>
 				<template v-for="{ node, info } in selected" :key="node.nodeId"
 					><h3>{{ info?.name ?? node.moduleId }}</h3>
 					<p class="pipeline-description">{{ info?.description }}</p>
+                    <p v-if="info?.id === 'filter_short'" class="pipeline-description">{{ t("highlights.filterProtected") }}</p>
 					<p v-if="isModuleMissing(node)" class="view-error" role="alert">
 						{{ t("postprocess.node.missing") }}
 					</p>

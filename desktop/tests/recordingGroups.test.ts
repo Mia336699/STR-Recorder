@@ -20,3 +20,17 @@ test('mixed old and new files do not misread the username or invent a group',()=
  const recovered=file(2,{group_started_at:undefined,part_index:undefined});assert.equal(groupRecordings([file(1),recovered]).length,1);
  assert.equal(recordingName({...old,name:'a_b_part01_20261017_190000.mp4'}).username,'a_b');
 });
+
+test("a broadcast groups restarted captures by session order", () => {
+  const id = "2026-11-02T15:30:00Z-broadcast";
+  const before = file(12, { session_id: id, session_part: 12 });
+  const after = file(1, {
+    name: "a_b_20261103_010500_part01.mp4",
+    path: "/test/chaturbate/a_b/a_b_20261103_010500_part01.mp4",
+    session_id: id,
+    session_part: 13,
+  });
+  const groups = groupRecordings([after, before]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].files.map((item) => item.session_part), [12, 13]);
+});

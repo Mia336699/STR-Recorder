@@ -24,6 +24,8 @@ if [ -d "$STAGE/STR Recorder.app" ]; then rm -rf "$STAGE/STR Recorder.app"; fi
 ditto "$APP" "$STAGE/STR Recorder.app"
 ln -sfn /Applications "$STAGE/Applications"
 cp docs/MACOS.md "$STAGE/安装说明.txt"
+cp scripts/setup-clip-detector.sh "$STAGE/安装免费检测模型.command"
+chmod +x "$STAGE/安装免费检测模型.command"
 VERSION="$(node -p 'require("./desktop/src-tauri/tauri.conf.json").version')"
 DMG="$PWD/build/desktop-macos/STR-Recorder-$VERSION-arm64.dmg"
 hdiutil create -volname 'STR Recorder' -srcfolder "$STAGE" -ov -format UDZO "$DMG"

@@ -242,7 +242,7 @@ pub fn run_pipeline(
         let module_id_for_log = node.module_id.clone();
         let status_text = std::sync::Mutex::new(String::new());
         let last_mod = std::sync::Mutex::new((0u32, 0u32));
-        let result = run_node(
+        let mut result = run_node(
             module,
             node,
             &current_input,
@@ -269,7 +269,20 @@ pub fn run_pipeline(
         // 若模块请求删除其输入文件，由主程序执行删除（同时清理对应的 meta 文件）
         // If the module requested deletion of its input file, the host performs the deletion
         // (also cleaning up the corresponding meta file)
-        if result.delete_input {
+        if result.success && result.output.is_none()
+            && (result.delete_input && crate::recording::highlights::source_protected(&current_input)
+                || node.module_id == "filter_short" && !result.delete_input)
+        {
+            result.message = if result.delete_input {
+                "短片原录像受保护，保留并继续后处理。".into()
+            } else {
+                "仅预览过滤结果，保留并继续后处理。".into()
+            };
+            result.delete_input = false;
+            result.output = Some(current_input.clone());
+        }
+
+        if result.delete_input && !crate::recording::highlights::source_protected(&current_input) {
             if let Err(e) = std::fs::remove_file(&current_input) {
                 tracing::warn!("DELETE_INPUT: failed to remove {:?}: {}", current_input, e);
             } else {
@@ -544,5 +557,48 @@ fn run_node(
         message,
         output: if success { output_path } else { None },
         delete_input: success && delete_input,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod filter_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn protected_and_dry_run_inputs_reach_the_next_module() {
+        let root = std::env::temp_dir().join(format!("str-filter-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = root.join("short.mp4");
+        let filter = root.join("filter");
+        let next = root.join("next");
+        std::fs::write(&fixture, b"fixture").unwrap();
+        std::fs::write(&filter, "#!/bin/sh\nif [ \"$PP_PARAM_DRY_RUN\" != true ]; then echo DELETE_INPUT; fi\n").unwrap();
+        std::fs::write(&next, "#!/bin/sh\ntest -f \"$PP_INPUT\" && printf 'OUTPUT:%s\\n' \"$PP_INPUT\"\n").unwrap();
+        for program in [&filter, &next] {
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let modules = [("filter_short", filter), ("next", next)].map(|(id, exe_path)| ModuleInfo {
+            id: id.into(), name: id.into(), description: String::new(), params: vec![],
+            i18n: None, exe_path,
+        });
+        let mut pipeline = PipelineConfig {
+            nodes: modules.iter().map(|module| PipelineNode {
+                node_id: module.id.clone(), module_id: module.id.clone(), params: HashMap::new(),
+                enabled: true,
+            }).collect(),
+        };
+        for dry_run in [true, false] {
+            pipeline.nodes[0].params.insert("dry_run".into(), dry_run.into());
+            if !dry_run {
+                crate::recording::highlights::protect_source(&fixture).unwrap();
+            }
+            let results = run_pipeline(&fixture, &pipeline, &modules, None, 0.0,
+                |_, _, _, _, _, _| {}, |_, _, _| {});
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|result| result.success));
+            assert!(fixture.is_file());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

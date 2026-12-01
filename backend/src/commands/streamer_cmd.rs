@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub struct StreamerEntry {
     pub username: String,
     pub auto_record: bool,
+
     pub added_at: String,
     /// 是否在线 / Whether online
     pub is_online: bool,
@@ -45,6 +46,7 @@ pub async fn list_streamers(
             StreamerEntry {
                 username: s.username.clone(),
                 auto_record: s.auto_record,
+
                 added_at: s.added_at,
                 is_online: status.as_ref().map(|s| s.is_online).unwrap_or(false),
                 is_recording: recorder.is_recording(&s.username),
@@ -89,19 +91,10 @@ pub async fn add_streamer(
 /// Remove a streamer from the tracking list, stopping any recording and deleting the recording directory.
 pub async fn remove_streamer(
     username: String,
-    state: &Arc<AppState>,
+    _state: &Arc<AppState>,
     recorder: &Arc<RecorderManager>,
 ) -> Result<()> {
-    if recorder.is_recording(&username) {
-        recorder.stop_recording(&username).await?;
-    }
-    let settings = state.get_settings();
-    let streamer_dir = std::path::PathBuf::from(&settings.output_dir).join(&username);
-    if streamer_dir.exists() {
-        std::fs::remove_dir_all(&streamer_dir)?;
-    }
-    state.remove_streamer(&username)?;
-    Ok(())
+    recorder.untrack_room(&username).await
 }
 
 /// 设置指定主播的自动录制开关。

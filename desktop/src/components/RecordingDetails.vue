@@ -41,7 +41,7 @@ const media = ref<
 const probeError = ref("");
 let generation = 0;
 const finalized = computed(
-	() => !props.file.is_recording && !props.file.status?.startsWith("merging"),
+	() => !props.file.is_recording && !props.file.status?.startsWith("merging") && props.file.status !== "merge_error",
 );
 watch(
 	() => [props.file.path, finalized.value],

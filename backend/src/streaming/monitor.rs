@@ -180,7 +180,7 @@ impl StatusMonitor {
             tracing::info!("try_start_pending: auto-starting recording → {}", username);
             let _ = self
                 .recorder
-                .start_recording_with_audio(&username, &playlist_url, audio_url, Arc::clone(emitter))
+                .start_automatic(&username, &playlist_url, audio_url, Arc::clone(emitter))
                 .await;
         }
     }
@@ -326,6 +326,9 @@ impl StatusMonitor {
             }
         };
 
+        let presence = info.confirmed_presence();
+        self.recorder.observe_show(&username, presence, emitter);
+
         let status = StreamerStatus {
             username: username.clone(),
             is_online: info.is_online,
@@ -355,7 +358,7 @@ impl StatusMonitor {
 
         self.statuses.write().insert(username.clone(), status);
 
-        let stream_no_longer_recordable = is_recording && !info.is_recordable;
+        let stream_no_longer_recordable = is_recording && !info.is_recordable && presence != Some(false);
         if stream_no_longer_recordable {
             tracing::info!(
                 "Stream no longer recordable → {} (is_online={}, is_recordable={}, status={}), stopping recording",
@@ -378,7 +381,7 @@ impl StatusMonitor {
             tracing::info!("Auto-starting recording → {} (just_online={}, dropped={}, natural_stop={}, should_be={})", username, just_came_online, recording_dropped, naturally_stopped, should_be_recording);
             let _ = self
                 .recorder
-                .start_recording_with_audio(&username, playlist_url, info.audio_playlist_url.clone(), Arc::clone(emitter))
+                .start_automatic(&username, playlist_url, info.audio_playlist_url.clone(), Arc::clone(emitter))
                 .await;
         }
     }

@@ -74,6 +74,10 @@ async fn records_both_platforms_and_merges_video_with_audio() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     // AppState's executable-relative config is inside this freshly built test directory.
     // Override settings in memory; never save or start the status monitor.
+    let tools = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .find(|path| path.join("ffmpeg").is_file() && path.join("ffprobe").is_file())
+        .unwrap();
+    stripchat_recorder_lib::core::runtime::initialize(root.join("app"), tools).unwrap();
     let state = AppState::new().unwrap();
     {
         let mut data = state.data.write();
@@ -85,8 +89,13 @@ async fn records_both_platforms_and_merges_video_with_audio() {
         data.settings.merge_format = "mp4".into();
         data.pipeline.nodes.clear();
     }
-    let recorder = RecorderManager::new(state);
+    state.add_streamer_with_auto_record("alice", Some(true)).unwrap();
+    let recorder = RecorderManager::new(state.clone());
     let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+    let url = format!("http://{address}/playlist.m3u8");
+    state.data.write().settings.auto_record = false;
+    assert!(recorder.start_automatic("alice", &url, None, emitter.clone()).await.is_err());
+    assert!(!recorder.is_recording("alice"));
     for identity in ["alice", "chaturbate~alice"] {
         let session = PathBuf::from(
             recorder
@@ -123,6 +132,7 @@ async fn records_both_platforms_and_merges_video_with_audio() {
                 .count(),
             3
         );
+        let output = session.with_extension("mp4");
         if identity.starts_with("chaturbate~") {
             tokio::time::timeout(Duration::from_secs(30), recorder.shutdown())
                 .await.expect("desktop shutdown must finalize recordings");
@@ -130,9 +140,33 @@ async fn records_both_platforms_and_merges_video_with_audio() {
                 "new_room", &format!("http://{address}/playlist.m3u8"), emitter.clone()
             ).await.is_err(), "shutdown must reject new sessions");
         } else {
-            recorder.stop_recording(identity).await.unwrap();
+            let history = session.parent().unwrap().join("history.mp4");
+            std::fs::copy(media.join("playlist105.ts"), &history).unwrap();
+            let old = std::fs::read(&history).unwrap();
+            let mut next_settings = state.get_settings();
+            next_settings.output_dir = root.join("other").to_string_lossy().into();
+            assert!(recorder.update_settings(next_settings).await.is_err());
+            // A filename collision makes the ordinary merge fail without touching its inputs.
+            std::fs::write(&output, b"occupied").unwrap();
+            recorder.untrack_room(identity).await.unwrap();
+            assert!(!recorder.is_recording(identity));
+            assert!(state.get_streamers().is_empty());
+            state.data.write().settings.auto_record = true;
+            assert!(recorder.start_automatic(identity, &url, None, emitter.clone()).await.is_err());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if stripchat_recorder_lib::recording::meta::read_meta(&output)
+                        .is_some_and(|meta| meta.status == "merge_error") { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("merge failure should be recorded");
+            assert_eq!(std::fs::read(&history).unwrap(), old);
+            assert_eq!(std::fs::read(&output).unwrap(), b"occupied");
+            assert!(session.is_dir());
+            std::fs::remove_file(&output).unwrap();
+            recorder.retry_merge(&output, emitter.clone()).await.unwrap();
+            assert_eq!(std::fs::read(&history).unwrap(), old);
         }
-        let output = session.with_extension("mp4");
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if output.exists() && !session.exists() {

@@ -85,6 +85,8 @@ pub struct Settings {
     pub poll_interval_secs: u64,
     /// 是否默认开启自动录制 / Whether auto-record is enabled by default
     pub auto_record: bool,
+    #[serde(default)]
+    pub auto_highlights: bool,
     /// Stripchat API 代理地址 / Stripchat API proxy URL
     pub api_proxy_url: Option<String>,
     /// CDN 分片下载代理地址 / CDN segment download proxy URL
@@ -179,6 +181,7 @@ impl Default for Settings {
             output_dir,
             poll_interval_secs: 30,
             auto_record: true,
+            auto_highlights: false,
             api_proxy_url: None,
             cdn_proxy_url: None,
             sc_mirror_url: None,
@@ -399,8 +402,6 @@ impl AppState {
         self.save()
     }
 
-    /// 设置指定主播的自动录制开关并保存。
-    /// Set the auto-record toggle for a specific streamer and save.
     pub fn set_auto_record(&self, username: &str, enabled: bool) -> Result<()> {
         let mut data = self.data.write();
         if let Some(s) = data.streamers.iter_mut().find(|s| s.username == username) {

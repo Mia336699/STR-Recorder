@@ -133,21 +133,19 @@ export const useStreamersStore = defineStore("streamers", () => {
 		return call<string>("start_recording", { username });
 	}
 
-	/**
-	 * 手动停止录制指定主播。
-	 * 立即在本地将录制状态设为 false，防止 UI 闪烁。
-	 *
-	 * Manually stop recording a specific streamer.
-	 * Immediately sets recording state to false locally to prevent UI flicker.
-	 *
-	 * @param username - 主播用户名 / Streamer username
-	 */
-	async function stopRecording(username: string) {
-		stoppingSet.value.add(username);
-		const s = streamers.value.find((s) => s.username === username);
-		if (s) s.is_recording = false;
-		await call("stop_recording", { username });
-	}
+    async function stopRecording(username: string) {
+        if (stoppingSet.value.has(username)) return;
+        stoppingSet.value.add(username);
+        try {
+            await call("stop_recording", { username });
+            const room = streamers.value.find(s => s.username === username);
+            if (room) {
+                room.is_recording = false;
+            }
+        } finally {
+            stoppingSet.value.delete(username);
+        }
+    }
 
 	/**
 	 * 初始化后端事件监听器（只执行一次）。
@@ -160,7 +158,7 @@ export const useStreamersStore = defineStore("streamers", () => {
 		if (listenersReady) return;
 		listenersReady = true;
 		await Promise.all([
-			on("streamer-added", (payload) => {
+            on("streamer-added", (payload) => {
 				const p = payload as { username: string };
 				// 非本地操作时显示提示 / Show notification for non-local actions
 				if (!localActions.has(`add:${p.username}`)) {
@@ -186,7 +184,7 @@ export const useStreamersStore = defineStore("streamers", () => {
 					const isStopping = stoppingSet.value.has(p.username);
 					Object.assign(s, {
 						is_online: p.is_online,
-						is_recording: isStopping ? false : p.is_recording,
+						is_recording: isStopping ? s.is_recording : p.is_recording,
 						is_recordable: isStopping ? s.is_recordable : p.is_recordable,
 						viewers: p.viewers,
 						status: p.status,
@@ -198,14 +196,12 @@ export const useStreamersStore = defineStore("streamers", () => {
 			}),
 			on("recording-started", (payload) => {
 				const p = payload as { username: string; file_path: string };
-				stoppingSet.value.delete(p.username);
 				const s = streamers.value.find((s) => s.username === p.username);
 				if (s) s.is_recording = true;
 			}),
 			on("recording-stopped", (payload) => {
 				const p = payload as { username: string; is_recording?: boolean };
 				if (p.is_recording) return;
-				stoppingSet.value.delete(p.username);
 				const s = streamers.value.find((s) => s.username === p.username);
 				if (s) s.is_recording = false;
 			}),
@@ -236,6 +232,7 @@ export const useStreamersStore = defineStore("streamers", () => {
 		setAutoRecord,
 		startRecording,
 		stopRecording,
+        stoppingSet,
 		initListeners,
 	};
 });

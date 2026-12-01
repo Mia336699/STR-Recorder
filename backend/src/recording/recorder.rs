@@ -10,6 +10,10 @@
 //! - Automatically triggering the post-processing pipeline after recording completes
 //! - Merging leftover incomplete recording segments on startup
 
+use super::highlights::{self, Highlights, Timeline};
+use super::shows::{CHECKPOINT, RegisteredPart, Shows};
+use sha2::{Digest, Sha256};
+
 use crate::config::settings::AppState;
 use crate::core::emitter::{Emitter, EmitterExt};
 use crate::core::error::{AppError, Result};
@@ -23,7 +27,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 /// 全局 ffmpeg 并发信号量，限制同时运行的 ffmpeg 进程数（最多 4 个）。
 /// Global ffmpeg concurrency semaphore, limiting simultaneous ffmpeg processes (max 4).
@@ -41,12 +45,35 @@ pub struct RecordingSession {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// 停止录制的信号发送端 / Sender to signal recording stop
     stop_tx: mpsc::Sender<()>,
+    released: watch::Receiver<bool>,
+    reported_offline: Arc<AtomicBool>,
     naming: super::naming::PartName,
+}
+
+#[derive(Debug)]
+struct Continuation {
+    playlist_url: String,
+    audio_playlist_url: Option<String>,
+    downloaded_sequences: HashSet<u32>,
+}
+
+struct Capture {
+    timeline: Timeline,
+    merges: Vec<tokio::task::JoinHandle<Result<Option<PathBuf>>>>,
+    previous_sequence: Option<u32>,
+    output: PathBuf,
+    prior_seconds: f64,
+    next_checkpoint: f64,
+    recent_segments: HashSet<(u32, [u8; 32])>,
 }
 
 /// 录制管理器，管理所有主播的录制会话。
 /// Recording manager that manages all streamer recording sessions.
 pub struct RecorderManager {
+    highlights: Highlights,
+    shows: Shows,
+    show_deadlines: parking_lot::Mutex<HashMap<(PathBuf, String), i64>>,
+    lifecycle: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
     pending_tasks: AtomicUsize,
     /// 应用状态 / Application state
@@ -76,7 +103,12 @@ impl RecorderManager {
         self.shutting_down.store(true, Ordering::SeqCst);
         loop {
             let names: Vec<String> = self.sessions.read().keys().cloned().collect();
-            for name in names { let _ = self.stop_recording(&name).await; }
+            let mut stops = tokio::task::JoinSet::new();
+            for name in names {
+                let manager = self.clone();
+                stops.spawn(async move { let _ = manager.stop_recording(&name).await; });
+            }
+            while stops.join_next().await.is_some() {}
             if self.pending_tasks.load(Ordering::SeqCst) == 0 { break; }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -86,6 +118,10 @@ impl RecorderManager {
     /// Create a new recorder manager instance.
     pub fn new(state: Arc<AppState>) -> Arc<Self> {
         Arc::new(Self {
+            highlights: Default::default(),
+            shows: Default::default(),
+            show_deadlines: Default::default(),
+            lifecycle: Default::default(),
             shutting_down: AtomicBool::new(false),
             pending_tasks: AtomicUsize::new(0),
             state,
@@ -102,6 +138,197 @@ impl RecorderManager {
     /// Check if a specific streamer is currently being recorded.
     pub fn is_recording(&self, username: &str) -> bool {
         self.sessions.read().contains_key(username)
+    }
+
+    pub fn observe_show(self: &Arc<Self>, room: &str, online: Option<bool>, emitter: &Arc<dyn Emitter>) {
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        if let Some(online) = online
+            && let Err(error) = self.shows.observe(&output, room, online, chrono::Utc::now().timestamp())
+        {
+            tracing::warn!("Could not update broadcast state for {room}: {error}");
+        }
+        if online == Some(false) {
+            if let Some(session) = self.sessions.read().get(room) {
+                session.reported_offline.store(true, Ordering::SeqCst);
+                let _ = session.stop_tx.try_send(());
+            }
+            self.arm_show_deadline(&output, room, emitter);
+        }
+        self.schedule_show(&output, room, emitter);
+    }
+
+    fn arm_show_deadline(self: &Arc<Self>, output: &std::path::Path, room: &str, emitter: &Arc<dyn Emitter>) {
+        let Ok(Some(deadline)) = self.shows.deadline(output, room) else { return };
+        let key = (output.to_owned(), room.to_owned());
+        if self.show_deadlines.lock().insert(key.clone(), deadline) == Some(deadline) { return; }
+        let manager = Arc::downgrade(self);
+        let emitter = emitter.clone();
+        tokio::spawn(async move {
+            let remaining = deadline.saturating_sub(chrono::Utc::now().timestamp()).max(0) as u64;
+            tokio::time::sleep(std::time::Duration::from_secs(remaining)).await;
+            let Some(manager) = manager.upgrade() else { return };
+            {
+                let mut deadlines = manager.show_deadlines.lock();
+                if deadlines.get(&key) != Some(&deadline) { return; }
+                deadlines.remove(&key);
+            }
+            let (output, room) = key;
+            let now = chrono::Utc::now().timestamp();
+            if let Err(error) = manager.shows.seal_elapsed(&output, &room, now) {
+                tracing::warn!("Could not close broadcast for {room}: {error}");
+            }
+            manager.schedule_show(&output, &room, &emitter);
+        });
+    }
+
+    pub fn migrate_highlight_exports(&self, emitter: &Arc<dyn Emitter>) {
+        self.highlights.migrate_legacy_exports(
+            std::path::Path::new(&self.state.get_settings().output_dir), emitter,
+        );
+    }
+
+    pub fn refresh_highlights(self: &Arc<Self>, emitter: &Arc<dyn Emitter>) {
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        for room in self.state.get_streamers() {
+            self.arm_show_deadline(&output, &room.username, emitter);
+            self.schedule_show(&output, &room.username, emitter);
+        }
+    }
+
+    fn schedule_show(self: &Arc<Self>, output: &std::path::Path, room: &str, emitter: &Arc<dyn Emitter>) {
+        if self.shutting_down.load(Ordering::SeqCst) || !self.state.get_settings().auto_highlights {
+            return;
+        }
+        let shows = match self.shows.list(output, room) {
+            Ok(shows) => shows,
+            Err(error) => { tracing::warn!("Could not read broadcasts for {room}: {error}"); return; }
+        };
+        for show in shows {
+            if let Some(limit) = show.offline_checkpoint() {
+                let (paths, seconds, ready) = show.available(output, limit);
+                if ready && self.queue_show_update(output, room, &show, paths, seconds, true, emitter) {
+                    continue;
+                }
+            }
+
+            let (paths, seconds, _) = show.available(output, usize::MAX);
+            self.queue_show_update(output, room, &show, paths, seconds, false, emitter);
+        }
+    }
+
+    fn queue_show_update(
+        self: &Arc<Self>, output: &std::path::Path, room: &str, show: &super::shows::Show,
+        paths: Vec<PathBuf>, seconds: f64, offline: bool, emitter: &Arc<dyn Emitter>,
+    ) -> bool {
+        match self.highlights.enqueue_show(output, show, paths, seconds, Some(offline), emitter) {
+            Ok(Some(job)) => {
+                self.spawn_highlights(output.to_owned(), job, Some((room.to_owned(), seconds)), emitter.clone());
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!("Could not queue broadcast highlights for {room}: {error}");
+                false
+            }
+        }
+    }
+
+    pub fn list_highlights(&self) -> Vec<highlights::Job> {
+        self.highlights.list(std::path::Path::new(&self.state.get_settings().output_dir))
+    }
+
+    pub fn generate_highlights(
+        self: &Arc<Self>, paths: Vec<PathBuf>, emitter: Arc<dyn Emitter>,
+    ) -> Result<()> {
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        let sources = highlights::validate_sources(&output, paths)?;
+        self.enqueue_highlights(output, sources, emitter)
+    }
+
+    pub async fn regenerate_show(
+        self: &Arc<Self>, source: PathBuf, emitter: Arc<dyn Emitter>,
+    ) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Application is shutting down".into());
+        }
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        let source = crate::commands::recording_cmd::completed_recording_path(&output, &source)?;
+        let room = source.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str())
+            .ok_or("Missing recording room")?;
+        let timeline = Timeline::from_video(&source).ok_or("Missing recording timeline")?;
+        let show = self.shows.list(&output, room)?.into_iter()
+            .find(|show| show.id == timeline.session).ok_or("Broadcast not found")?;
+        let (paths, seconds, _) = show.available(&output, usize::MAX);
+        if !paths.contains(&source) {
+            return Err("请先恢复该场次前面尚未完成的分卷。".into());
+        }
+        if let Some(job) = self.highlights.enqueue_show(&output, &show, paths, seconds, None, &emitter)? {
+            self.spawn_highlights(output, job, Some((room.to_owned(), seconds)), emitter);
+        }
+        Ok(())
+    }
+
+    pub async fn retry_merge(
+        self: &Arc<Self>, path: &std::path::Path, emitter: Arc<dyn Emitter>,
+    ) -> Result<()> {
+        let lifecycle = self.lifecycle.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Application is shutting down".into());
+        }
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        let directory = path.with_extension("");
+        if !directory.canonicalize()?.starts_with(output.canonicalize()?) || !directory.is_dir()
+            || directory.file_name() != path.file_stem()
+            || !crate::recording::meta::read_meta(path).is_some_and(|meta| meta.status == "merge_error")
+        {
+            return Err("没有可重试的录像分片。".into());
+        }
+        let room = directory.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str())
+            .ok_or("Missing recording room")?.to_owned();
+        if self.is_file_locked(&directory)
+            || self.merging_dirs.read().contains(&directory)
+            || !self.waiting_merge_dirs.write().insert(directory.clone())
+        {
+            return Err("录像仍在录制或合并。".into());
+        }
+        self.pending_tasks.fetch_add(1, Ordering::SeqCst);
+        let manager = self.clone();
+        let task = tokio::spawn(async move {
+            let _guard = RecordingTaskGuard(manager.clone());
+            let merged = manager.finish_file(room.clone(), directory, emitter.clone(), None).await?;
+            let path = merged.ok_or("没有成功合并的分片。")?;
+            manager.schedule_show(&output, &room, &emitter);
+            manager.process_completed(vec![path], emitter).await;
+            Ok(())
+        });
+        drop(lifecycle);
+        task.await.map_err(|error| AppError::Other(error.to_string()))?
+    }
+
+    fn enqueue_highlights(
+        self: &Arc<Self>, output: PathBuf, sources: Vec<PathBuf>, emitter: Arc<dyn Emitter>,
+    ) -> Result<()> {
+        if let Some(job) = self.highlights.enqueue(&output, sources, &emitter)? {
+            self.spawn_highlights(output, job, None, emitter);
+        }
+        Ok(())
+    }
+
+    fn spawn_highlights(
+        self: &Arc<Self>, output: PathBuf, job: highlights::Job,
+        broadcast: Option<(String, f64)>, emitter: Arc<dyn Emitter>,
+    ) {
+        let manager = self.clone();
+        self.pending_tasks.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let _guard = RecordingTaskGuard(manager.clone());
+            let seconds = broadcast.as_ref().map(|(_, seconds)| *seconds);
+            manager.highlights.run(&output, job, seconds, &emitter).await;
+            if let Some((room, _)) = broadcast {
+                manager.schedule_show(&output, &room, &emitter);
+            }
+        });
     }
 
     /// 获取 CDN TLD 缓存的共享引用（供 StreamApi 使用）。
@@ -163,20 +390,56 @@ impl RecorderManager {
         self: &Arc<Self>, username: &str, playlist_url: &str,
         audio_playlist_url: Option<String>, emitter: Arc<dyn Emitter>,
     ) -> Result<String> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(AppError::Other("Application is finalizing recordings".into()));
-        }
-        if self.is_recording(username) {
-            return Err(AppError::AlreadyRecording(username.to_string()));
-        }
+        let _lifecycle = self.lifecycle.lock().await;
+        self.start_session(username, Continuation {
+            playlist_url: playlist_url.to_owned(), audio_playlist_url,
+            downloaded_sequences: HashSet::new(),
+        }, emitter)
+    }
 
+    pub async fn start_automatic(
+        self: &Arc<Self>, username: &str, playlist_url: &str,
+        audio_playlist_url: Option<String>, emitter: Arc<dyn Emitter>,
+    ) -> Result<String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let data = self.state.data.read();
+        let enabled = data.settings.auto_record
+            && data.streamers.iter().any(|room| room.username == username && room.auto_record);
+        drop(data);
+        if !enabled {
+            return Err("Automatic recording is disabled for this room".into());
+        }
+        self.start_session(username, Continuation {
+            playlist_url: playlist_url.to_owned(), audio_playlist_url,
+            downloaded_sequences: HashSet::new(),
+        }, emitter)
+    }
+
+    pub async fn untrack_room(&self, username: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.state.remove_streamer(username)?;
+        if let Err(error) = self.stop_session(username).await
+            && !matches!(error, AppError::NotRecording(_))
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn update_settings(&self, settings: crate::config::settings::Settings) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if settings.output_dir != self.state.get_settings().output_dir
+            && self.pending_tasks.load(Ordering::SeqCst) > 0
+        {
+            return Err("请等录制、合并和精选任务完成后再更换录制目录。".into());
+        }
+        self.state.update_settings(settings)
+    }
+
+    fn start_session(
+        self: &Arc<Self>, username: &str, mut source: Continuation, emitter: Arc<dyn Emitter>,
+    ) -> Result<String> {
         let settings = self.state.get_settings();
-        if settings.max_concurrent > 0 && self.active_count() >= settings.max_concurrent {
-            return Err(AppError::Other(
-                "Max concurrent recordings reached".to_string(),
-            ));
-        }
-
         // Serialize admission with shutdown and duplicate starts.
         let mut sessions = self.sessions.write();
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -185,17 +448,28 @@ impl RecorderManager {
         if sessions.contains_key(username) {
             return Err(AppError::AlreadyRecording(username.into()));
         }
+        if settings.max_concurrent > 0 && sessions.len() >= settings.max_concurrent {
+            return Err("Max concurrent recordings reached".into());
+        }
         let now = chrono::Utc::now();
-        let parent = PathBuf::from(&settings.output_dir).join(username);
+        let output_root = PathBuf::from(&settings.output_dir);
+        let parent = output_root.join(username);
         let (naming, session_dir) = super::naming::PartName::first(&parent, username, now)?;
+        let RegisteredPart { timeline, previous_seconds: prior_seconds, recent_segments } =
+            self.shows.register(&output_root, username, &session_dir, None)?;
+        timeline.save(&session_dir)?;
 
         let (stop_tx, stop_rx) = mpsc::channel(1);
+        let (released_tx, released) = watch::channel(false);
+        let reported_offline = Arc::new(AtomicBool::new(false));
 
         let session = RecordingSession {
             username: username.to_string(),
             dir_path: session_dir.clone(),
             started_at: now,
             stop_tx,
+            released,
+            reported_offline: reported_offline.clone(),
             naming: naming.clone(),
         };
 
@@ -238,23 +512,19 @@ impl RecorderManager {
         let mut session_dir = session_dir;
         let manager = Arc::clone(self);
         let username = username.to_string();
-        let playlist_url = playlist_url.to_string();
         // merge_format 不在此处固化，合并时从 AppState 动态读取以支持录制中修改生效
         // merge_format is NOT captured here; read from AppState at merge time to support live changes
 
         tokio::spawn(async move {
             let _guard = RecordingTaskGuard(Arc::clone(&manager));
-            if let Err(e) = manager
-                .recording_loop(
-                    &username,
-                    &playlist_url,
-                    audio_playlist_url,
-                    &mut session_dir,
-                    stop_rx,
-                    Arc::clone(&emitter),
-                )
-                .await
-            {
+            let mut capture = Capture {
+                timeline, merges: Vec::new(), previous_sequence: None, prior_seconds, recent_segments,
+                output: output_root.clone(), next_checkpoint: ((prior_seconds / CHECKPOINT).floor() + 1.0) * CHECKPOINT,
+            };
+            manager.schedule_show(&output_root, &username, &emitter);
+            if let Err(e) = manager.recording_loop(
+                &username, &mut source, &mut session_dir, stop_rx, &mut capture, emitter.clone()
+            ).await {
                 tracing::error!("Recording error → {}: {}", username, e);
             }
 
@@ -265,16 +535,35 @@ impl RecorderManager {
                     .max(0) as u64
             });
 
-            manager.sessions.write().remove(&username);
-
-            let was_manual = manager.manually_stopping.write().remove(&username);
-            if !was_manual {
-                manager.naturally_stopped.write().insert(username.clone());
+            manager.waiting_merge_dirs.write().insert(session_dir.clone());
+            {
+                let mut sessions = manager.sessions.write();
+                if !manager.manually_stopping.write().remove(&username) {
+                    manager.naturally_stopped.write().insert(username.clone());
+                }
+                if reported_offline.load(Ordering::SeqCst)
+                    && let Err(error) = manager.shows.finish_offline_capture(&output_root, &username, &capture.timeline)
+                {
+                    tracing::warn!("Could not save the offline capture boundary for {username}: {error}");
+                }
+                sessions.remove(&username);
             }
+            released_tx.send_replace(true);
 
-            manager
-                .finish_file(username, session_dir, emitter, record_duration_secs)
-                .await;
+            let last = manager.finish_file(
+                username.clone(), session_dir, emitter.clone(), record_duration_secs
+            ).await;
+            let mut sources = Vec::new();
+            for merge in capture.merges {
+                if let Ok(Ok(Some(path))) = merge.await { sources.push(path); }
+            }
+            match last {
+                Ok(Some(path)) => sources.push(path),
+                Ok(None) => {}
+                Err(error) => tracing::error!("{error}"),
+            }
+            manager.schedule_show(&output_root, &username, &emitter);
+            manager.process_completed(sources, emitter).await;
         });
 
         Ok(result_path)
@@ -287,7 +576,7 @@ impl RecorderManager {
         session_dir: PathBuf,
         emitter: Arc<dyn Emitter>,
         record_duration_secs: Option<u64>,
-    ) {
+    ) -> Result<Option<PathBuf>> {
         let manager = self;
         // 录制结束时读取最新的 merge_format，确保设置变更能在本次合并中生效
         // Read the latest merge_format when recording ends so any in-flight setting change takes effect
@@ -333,6 +622,11 @@ impl RecorderManager {
             crate::recording::meta::set_status(&target_path, "merging_waiting");
         }
 
+        if let Some(timeline) = Timeline::for_directory(&session_dir)
+            && let Err(error) = timeline.attach(&session_dir, &merge_format)
+        {
+            tracing::warn!("Could not attach recording timeline: {error}");
+        }
         let video_duration_secs = tokio::task::spawn_blocking(move || {
             let _startup_guard = state_clone
                 .startup_lock
@@ -390,23 +684,10 @@ impl RecorderManager {
             let merged_path = parent.join(format!("{}.{}", stem, merge_format_clone));
 
             if duration.is_some() {
-                if merged_path.exists() {
-                    let pipeline = state_clone.get_pipeline();
-                    if !pipeline.nodes.is_empty() {
-                        // 有后处理流水线：status → "pp_waiting"（由 run_postprocess_for_path 设置）
-                        // Has pipeline: status → "pp_waiting" (set by run_postprocess_for_path)
-                        crate::commands::postprocess_cmd::run_postprocess_for_path(
-                            &merged_path,
-                            &pipeline,
-                            &emitter_clone,
-                            &state_clone,
-                        );
-                    } else {
-                        // 无后处理流水线：直接标记为 finish
-                        // No pipeline: mark as finish directly
-                        crate::recording::meta::set_status(&merged_path, "finish");
-                    }
+                if let Err(error) = highlights::protect_source(&merged_path) {
+                    tracing::warn!("Could not protect captured source: {error}");
                 }
+                crate::recording::meta::set_status(&merged_path, "finish");
             } else {
                 // Keep downloaded segments after a failed merge so the next launch can recover.
                 let has_segments = fs::read_dir(&session_dir_clone).ok().is_some_and(|entries|
@@ -447,6 +728,27 @@ impl RecorderManager {
                 "is_recording": manager.is_recording(&username),
             }),
         );
+        if video_duration_secs.is_none() && session_dir.exists() {
+            return Err(format!("Recording merge failed: {}", session_dir.display()).into());
+        }
+        Ok(video_duration_secs.map(|_| PathBuf::from(merged_video_path)))
+    }
+
+    async fn process_completed(
+        &self, sources: Vec<PathBuf>, emitter: Arc<dyn Emitter>,
+    ) {
+        let state = self.state.clone();
+        let pipeline = state.get_pipeline();
+        if pipeline.nodes.is_empty() { return; }
+        let _ = tokio::task::spawn_blocking(move || {
+            for path in sources {
+                if let Err(error) = highlights::protect_source(&path) {
+                    tracing::error!("Failed to protect highlight source: {error}");
+                    continue;
+                }
+                crate::commands::postprocess_cmd::run_postprocess_for_path(&path, &pipeline, &emitter, &state);
+            }
+        }).await;
     }
 
     /// Rotate only between complete HLS segments, keeping the download history intact.
@@ -455,6 +757,7 @@ impl RecorderManager {
         username: &str,
         session_dir: &mut PathBuf,
         emitter: &Arc<dyn Emitter>,
+        capture: &mut Capture,
     ) -> Result<()> {
         let parent = session_dir.parent().unwrap_or(session_dir);
         let now = chrono::Utc::now();
@@ -474,6 +777,10 @@ impl RecorderManager {
             crate::recording::meta::write_meta(&target, &meta);
         }
         crate::recording::meta::set_status(&target, "recording");
+        let registered = self.shows.register(&capture.output, username, &next_dir, Some(&capture.timeline))?;
+        registered.timeline.save(&next_dir)?;
+        capture.timeline = registered.timeline;
+        capture.prior_seconds = registered.previous_seconds;
         let previous = std::mem::replace(session_dir, next_dir);
         // Lock the completed directory before releasing its active-session protection.
         self.waiting_merge_dirs.write().insert(previous.clone());
@@ -498,27 +805,35 @@ impl RecorderManager {
         let username = username.to_string();
         let emitter = Arc::clone(emitter);
         self.pending_tasks.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(async move {
+        let output = capture.output.clone();
+        capture.merges.push(tokio::spawn(async move {
             let _guard = RecordingTaskGuard(Arc::clone(&manager));
-            manager
-                .finish_file(username, previous, emitter, duration)
-                .await;
-        });
+            let result = manager.finish_file(username.clone(), previous, emitter.clone(), duration).await;
+            manager.schedule_show(&output, &username, &emitter);
+            result
+        }));
         Ok(())
     }
 
     /// 手动停止录制（标记为手动停止，防止自动重录）。
     /// Manually stop recording (marks as manually stopped to prevent auto-restart).
     pub async fn stop_recording(self: &Arc<Self>, username: &str) -> Result<()> {
-        let session = self
-            .sessions
-            .read()
-            .get(username)
-            .cloned()
-            .ok_or_else(|| AppError::NotRecording(username.to_string()))?;
-        self.manually_stopping.write().insert(username.to_string());
-        let _ = session.stop_tx.send(()).await;
-        Ok(())
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_session(username).await.map(|_| ())
+    }
+
+    async fn stop_session(&self, username: &str) -> Result<RecordingSession> {
+        let mut session = {
+            let sessions = self.sessions.read();
+            let session = sessions.get(username).cloned()
+                .ok_or_else(|| AppError::NotRecording(username.to_string()))?;
+            self.manually_stopping.write().insert(username.to_string());
+            session
+        };
+        let _ = session.stop_tx.try_send(());
+        session.released.wait_for(|released| *released).await
+            .map_err(|_| AppError::Other("Recording ended without releasing its session".into()))?;
+        Ok(session)
     }
 
     /// 自动停止录制（不标记为手动停止，允许自动重录）。
@@ -544,13 +859,14 @@ impl RecorderManager {
     async fn recording_loop(
         self: &Arc<Self>,
         username: &str,
-        playlist_url: &str,
-        mut audio_playlist_url: Option<String>,
+        source: &mut Continuation,
         session_dir: &mut PathBuf,
         mut stop_rx: mpsc::Receiver<()>,
+        capture: &mut Capture,
         emitter: Arc<dyn Emitter>,
     ) -> Result<()> {
         // 初始设置快照，用于检测变更 / Initial settings snapshot for change detection
+        let Continuation { playlist_url, audio_playlist_url, downloaded_sequences } = source;
         let mut last_settings = self.state.get_settings();
         let mut api = StreamApi::new(
             last_settings.api_proxy_url.as_deref(),
@@ -565,10 +881,7 @@ impl RecorderManager {
             last_settings.preferred_resolution,
             &last_settings.resolution_preference,
         );
-        let mut current_playlist_url = playlist_url.to_string();
-        let mut url_prefix = get_url_prefix(&current_playlist_url);
-
-        let mut downloaded_sequences: HashSet<u32> = HashSet::new();
+        let mut url_prefix = get_url_prefix(playlist_url);
         let mut mp4_header: Option<Vec<u8>> = None;
         let mut cached_init_url: Option<String> = None;
         let mut recorded_secs = 0.0;
@@ -608,7 +921,7 @@ impl RecorderManager {
                     Ok(new_api) => {
                         api = new_api
                             .with_channel(username)
-                            .with_audio_playlist(&current_playlist_url,audio_playlist_url.clone())
+                            .with_audio_playlist(playlist_url,audio_playlist_url.clone())
                             .with_mouflon_keys(current_mouflon_keys)
                             .with_resolution_selection(
                                 current_settings.preferred_resolution,
@@ -639,15 +952,16 @@ impl RecorderManager {
                 }
                 result = self.fetch_segments(
                     &api,
-                    &current_playlist_url,
+                    playlist_url,
                     &url_prefix,
                     &mouflon_keys,
                     session_dir,
                     username,
-                    &mut downloaded_sequences,
+                    downloaded_sequences,
                     &mut mp4_header,
                     &mut cached_init_url,
                     &mut recorded_secs,
+                    capture,
                     &emitter,
                 ) => {
                     match result {
@@ -712,12 +1026,16 @@ impl RecorderManager {
                                 consecutive_cdn_failures = 0;
                                 match api.get_stream_info(username, true).await {
                                     Ok(info) => {
+                                        if info.confirmed_presence() == Some(false) {
+                                            self.observe_show(username, Some(false), &emitter);
+                                            break;
+                                        }
                                         if let Some(new_url) = info.playlist_url {
                                             tracing::info!("Refreshed playlist URL → {}", username);
                                             url_prefix = get_url_prefix(&new_url);
-                                            audio_playlist_url = info.audio_playlist_url;
+                                            *audio_playlist_url = info.audio_playlist_url;
                                         api = api.with_audio_playlist(&new_url, audio_playlist_url.clone());
-                                        current_playlist_url = new_url;
+                                        *playlist_url = new_url;
                                             playlist_refresh_failures = 0;
                                             retry_count = 0;
                                             wait_next_round = false;
@@ -744,12 +1062,16 @@ impl RecorderManager {
                             consecutive_cdn_failures = 0;
                             match api.get_stream_info(username, true).await {
                                 Ok(info) => {
+                                    if info.confirmed_presence() == Some(false) {
+                                        self.observe_show(username, Some(false), &emitter);
+                                        break;
+                                    }
                                     if let Some(new_url) = info.playlist_url {
                                         tracing::info!("Refreshed playlist URL → {}", username);
                                         url_prefix = get_url_prefix(&new_url);
-                                        audio_playlist_url = info.audio_playlist_url;
+                                        *audio_playlist_url = info.audio_playlist_url;
                                         api = api.with_audio_playlist(&new_url, audio_playlist_url.clone());
-                                        current_playlist_url = new_url;
+                                        *playlist_url = new_url;
                                         playlist_refresh_failures = 0;
                                         retry_count = 0;
                                         wait_next_round = false;
@@ -805,6 +1127,7 @@ impl RecorderManager {
         mp4_header: &mut Option<Vec<u8>>,
         cached_init_url: &mut Option<String>,
         recorded_secs: &mut f64,
+        capture: &mut Capture,
         emitter: &Arc<dyn Emitter>,
     ) -> Result<(usize, usize)> {
         api.prefetch_audio(playlist_url).await?;
@@ -846,9 +1169,14 @@ impl RecorderManager {
             match api.download_segment(&segment.url).await {
                 Ok(data) => {
                     if data.len() > 1000 {
+                        let fingerprint = (segment.sequence, Sha256::digest(&data).into());
+                        if capture.recent_segments.contains(&fingerprint) {
+                            downloaded_sequences.insert(segment.sequence);
+                            continue;
+                        }
                         let limit = self.state.get_settings().max_recording_duration_secs;
                         if recording_limit_reached(*recorded_secs, limit) {
-                            self.rotate_file(username, session_dir, emitter).await?;
+                            self.rotate_file(username, session_dir, emitter, capture).await?;
                             *recorded_secs = 0.0;
                         }
                         let ts_path = session_dir
@@ -872,12 +1200,26 @@ impl RecorderManager {
                                 continue;
                             }
                         };
-                        match convert_to_ts(fmp4, &ts_path).await {
+                        let pending_path = ts_path.with_extension("pending");
+                        match convert_to_ts(fmp4, &pending_path).await {
                             Ok(_) => {
+                                fs::rename(&pending_path, &ts_path)?;
+                                let gap = segment.discontinuity || capture.previous_sequence
+                                    .is_some_and(|prev| prev.wrapping_add(1) != segment.sequence);
+                                if let Err(error) = capture.timeline.segment(session_dir, segment.duration_secs, gap, fingerprint) {
+                                    tracing::warn!("Could not persist recorded duration: {error}");
+                                }
+                                capture.previous_sequence = Some(segment.sequence);
                                 append_to_m3u8(session_dir, &ts_path);
                                 downloaded_sequences.insert(segment.sequence);
                                 written += 1;
                                 *recorded_secs += segment.duration_secs;
+                                let total = capture.prior_seconds + capture.timeline.seconds;
+                                if self.state.get_settings().auto_highlights && total >= capture.next_checkpoint {
+                                    self.rotate_file(username, session_dir, emitter, capture).await?;
+                                    *recorded_secs = 0.0;
+                                    capture.next_checkpoint = ((total / CHECKPOINT).floor() + 1.0) * CHECKPOINT;
+                                }
                             }
                             Err(e) => {
                                 tracing::error!(
@@ -939,6 +1281,7 @@ async fn convert_to_ts(fmp4_data: Vec<u8>, ts_path: &PathBuf) -> Result<()> {
                 .creation_flags(0x08000000)
                 .args(["-y", "-i", "pipe:0", "-c", "copy", "-f", "mpegts"])
                 .arg(ts_path)
+                .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -950,6 +1293,7 @@ async fn convert_to_ts(fmp4_data: Vec<u8>, ts_path: &PathBuf) -> Result<()> {
             tokio::process::Command::new(crate::core::runtime::tool("ffmpeg"))
                 .args(["-y", "-i", "pipe:0", "-c", "copy", "-f", "mpegts"])
                 .arg(ts_path)
+                .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1080,7 +1424,9 @@ fn merge_segments(
 
     // 在合并前写入 #EXT-X-ENDLIST 标记，使 M3U8 成为完整的 VOD 播放列表
     // Write #EXT-X-ENDLIST before merging to finalize the M3U8 as a complete VOD playlist
-    if let Err(e) = fs::OpenOptions::new()
+    let has_end_marker = fs::read_to_string(&m3u8_path)
+        .is_ok_and(|playlist| playlist.lines().any(|line| line.trim() == "#EXT-X-ENDLIST"));
+    if !has_end_marker && let Err(e) = fs::OpenOptions::new()
         .append(true)
         .open(&m3u8_path)
         .and_then(|mut f| f.write_all(b"#EXT-X-ENDLIST\n"))
@@ -1346,6 +1692,10 @@ pub fn startup_merge_leftover_segments(
             .unwrap_or(&path)
             .join(format!("{}.{}", stem, merge_format));
         let path_str = path.to_string_lossy().to_string();
+        if let Some(timeline) = Timeline::for_directory(&path) {
+            let _ = timeline.attach(&path, merge_format);
+            if timeline.seconds > 0.0 { let _ = highlights::protect_source(&output_path); }
+        }
 
         recorder.waiting_merge_dirs.write().remove(&path);
         recorder.merging_dirs.write().insert(path.clone());
@@ -1458,7 +1808,7 @@ fn collect_segment_dirs(dir: &std::path::Path, result: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !path.is_dir() || highlights::is_highlight_directory(&path) {
             continue;
         }
         let has_segments = fs::read_dir(&path)
@@ -1509,6 +1859,7 @@ fn collect_unprocessed_videos(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if highlights::is_highlight_directory(&path) { continue; }
             collect_unprocessed_videos(&path, merge_format, pp_results, result);
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");

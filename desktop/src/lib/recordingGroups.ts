@@ -47,15 +47,16 @@ export function recordingGroupInfo(file: RecordingFile) {
 		file.name.startsWith("chaturbate~")
 			? ("Chaturbate" as const)
 			: ("Stripchat" as const);
-	const groupTime =
+	const sessionTime = file.session_id?.slice(0, file.session_id.lastIndexOf("-"));
+	const groupTime = sessionTime && Number.isFinite(Date.parse(sessionTime)) ? sessionTime :
 		file.group_started_at && Number.isFinite(Date.parse(file.group_started_at))
 			? file.group_started_at
 			: filenameTime(parsed.stamp) || file.started_at;
 	// New names share a fixed timestamp; legacy names remain separate sessions.
-	const groupToken =
+	const groupToken = file.session_id || (
 		parsed.part != null
 			? parsed.stamp || groupTime
-			: file.name.replace(/\.[^.]+$/, "");
+			: file.name.replace(/\.[^.]+$/, ""));
 	return {
 		key: `${parent}\n${parsed.username}\n${groupToken}`,
 		username: parsed.username,
@@ -64,8 +65,8 @@ export function recordingGroupInfo(file: RecordingFile) {
 	};
 }
 export function compareParts(a: RecordingFile, b: RecordingFile) {
-	const ap = recordingName(a).part,
-		bp = recordingName(b).part;
+	const ap = a.session_part ?? recordingName(a).part,
+		bp = b.session_part ?? recordingName(b).part;
 	return (
 		(ap != null && bp != null ? ap - bp : 0) ||
 		(Date.parse(a.started_at) || 0) - (Date.parse(b.started_at) || 0) ||

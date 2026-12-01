@@ -307,7 +307,9 @@ fn scan_and_ensure_meta(
             if name.starts_with('.') {
                 continue;
             }
-            scan_and_ensure_meta(&path, merge_format, count_created, count_updated);
+            if name != ".str-highlights" {
+                scan_and_ensure_meta(&path, merge_format, count_created, count_updated);
+            }
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
