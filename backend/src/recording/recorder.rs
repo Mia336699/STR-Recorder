@@ -182,6 +182,10 @@ impl RecorderManager {
     }
 
     pub fn migrate_highlight_exports(&self, emitter: &Arc<dyn Emitter>) {
+        let settings = self.state.get_settings();
+        if settings.auto_highlights {
+            self.highlights.resume_cleanup(std::path::Path::new(&settings.output_dir), emitter);
+        }
         self.highlights.migrate_legacy_exports(
             std::path::Path::new(&self.state.get_settings().output_dir), emitter,
         );
@@ -204,6 +208,18 @@ impl RecorderManager {
             Err(error) => { tracing::warn!("Could not read broadcasts for {room}: {error}"); return; }
         };
         for show in shows {
+            if !show.dated_highlights { continue; }
+            if show.sealed {
+                let (paths, seconds, ready) = show.available(output, usize::MAX);
+                let processing = self.state.pp_tasks.read();
+                let inputs_busy = paths.iter().any(|path|
+                    processing.get(path.to_string_lossy().as_ref()).is_some_and(|task| task.is_active()));
+                drop(processing);
+                if ready && !inputs_busy && show.all_parts_ready(&paths) {
+                    self.queue_show_update(output, room, &show, paths, seconds, true, emitter);
+                }
+                continue;
+            }
             if let Some(limit) = show.offline_checkpoint() {
                 let (paths, seconds, ready) = show.available(output, limit);
                 if ready && self.queue_show_update(output, room, &show, paths, seconds, true, emitter) {
@@ -262,6 +278,9 @@ impl RecorderManager {
         let (paths, seconds, _) = show.available(&output, usize::MAX);
         if !paths.contains(&source) {
             return Err("请先恢复该场次前面尚未完成的分卷。".into());
+        }
+        if show.dated_highlights {
+            return self.enqueue_highlights(output, paths, emitter);
         }
         if let Some(job) = self.highlights.enqueue_show(&output, &show, paths, seconds, None, &emitter)? {
             self.spawn_highlights(output, job, Some((room.to_owned(), seconds)), emitter);
@@ -324,7 +343,7 @@ impl RecorderManager {
         tokio::spawn(async move {
             let _guard = RecordingTaskGuard(manager.clone());
             let seconds = broadcast.as_ref().map(|(_, seconds)| *seconds);
-            manager.highlights.run(&output, job, seconds, &emitter).await;
+            manager.highlights.run(&output, job, seconds, || manager.state.get_settings().auto_highlights, &emitter).await;
             if let Some((room, _)) = broadcast {
                 manager.schedule_show(&output, &room, &emitter);
             }
@@ -545,6 +564,9 @@ impl RecorderManager {
                     && let Err(error) = manager.shows.finish_offline_capture(&output_root, &username, &capture.timeline)
                 {
                     tracing::warn!("Could not save the offline capture boundary for {username}: {error}");
+                }
+                if let Err(error) = manager.shows.discard_empty_tail(&output_root, &username, &session_dir, &capture.timeline) {
+                    tracing::warn!("Could not release empty broadcast tail for {username}: {error}");
                 }
                 sessions.remove(&username);
             }

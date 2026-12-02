@@ -19,6 +19,8 @@ pub struct Show {
     #[serde(default)]
     offline_checkpoint: Option<usize>,
     pub sealed: bool,
+    #[serde(default)]
+    pub dated_highlights: bool,
     parts: Vec<PathBuf>,
 }
 
@@ -141,7 +143,7 @@ impl Shows {
         let now = chrono::Utc::now();
         self.update(output, room, |shows| {
             let index =
-                previous.and_then(|timeline| shows.iter().position(|s| s.id == timeline.session));
+                previous.and_then(|timeline| shows.iter().position(|s| !s.sealed && s.id == timeline.session));
             let show = if let Some(index) = index {
                 &mut shows[index]
             } else {
@@ -162,6 +164,7 @@ impl Shows {
                         offline_since: None,
                         offline_checkpoint: None,
                         sealed: false,
+                        dated_highlights: true,
                         parts: vec![],
                     });
                 }
@@ -202,6 +205,21 @@ impl Shows {
         })
     }
 
+    /// A rotation can reserve the next part immediately before the stream ends.
+    /// Only the recorder that owns the still-empty directory may release that slot.
+    pub fn discard_empty_tail(&self, output: &Path, room: &str, dir: &Path, last: &Timeline) -> Result<()> {
+        if last.seconds != 0.0 || fs::read_dir(dir)?.any(|entry| {
+            entry.map_or(true, |entry| entry.path().extension().is_some_and(|ext| ext == "ts"))
+        }) { return Ok(()); }
+        self.update(output, room, |shows| {
+            let Some(show) = shows.iter_mut().find(|s| s.id == last.session) else { return ((), false) };
+            if show.parts.last().map(PathBuf::as_path) != Some(dir) { return ((), false); }
+            show.parts.pop();
+            show.offline_checkpoint = show.offline_checkpoint.map(|limit| limit.min(show.parts.len()));
+            ((), true)
+        })
+    }
+
     pub fn list(&self, output: &Path, room: &str) -> Result<Vec<Show>> {
         self.update(output, room, |shows| (shows.clone(), false))
     }
@@ -220,6 +238,14 @@ fn part_timeline(dir: &Path) -> Option<Timeline> {
 }
 
 impl Show {
+    pub fn all_parts_ready(&self, sources: &[PathBuf]) -> bool {
+        self.sealed && sources.len() == self.parts.len() && !sources.is_empty()
+            && self.parts.iter().zip(sources).enumerate().all(|(index, (dir, path))| {
+                !dir.exists() && Timeline::from_video(path).is_some_and(|t|
+                    t.session == self.id && t.part == index as u64 + 1)
+            })
+    }
+
     fn restore_offline_checkpoint(&mut self) -> bool {
         if self.offline_since.is_some() && self.offline_checkpoint.is_none() {
             self.offline_checkpoint = Some(self.parts.len());
@@ -269,6 +295,40 @@ impl Show {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgraded_open_show_remains_exempt_until_next_show() {
+        let root = std::env::temp_dir().join(format!("str-upgrade-{}", rand::random::<u64>()));
+        let file = Shows::file(&root, "room");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, br#"[{"id":"legacy","sealed":false,"offline_since":null,"parts":[]}]"#).unwrap();
+        let book = Shows::default();
+        book.register(&root, "room", &root.join("first"), None).unwrap();
+        assert!(!book.list(&root, "room").unwrap()[0].dated_highlights);
+        book.observe(&root, "room", false, 0).unwrap();
+        book.seal_elapsed(&root, "room", 3600).unwrap();
+        book.register(&root, "room", &root.join("second"), None).unwrap();
+        let shows = book.list(&root, "room").unwrap();
+        assert!(shows[0].sealed && !shows[0].dated_highlights && shows[1].dated_highlights);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reserved_empty_rotation_does_not_block_finalization() {
+        let root = std::env::temp_dir().join(format!("str-empty-tail-{}", rand::random::<u64>()));
+        let book = Shows::default();
+        let dir = root.join("room/last");
+        fs::create_dir_all(&dir).unwrap();
+        let last = book.register(&root, "room", &dir, None).unwrap().timeline;
+        let fragment = dir.join("room_segment01.ts");
+        fs::write(&fragment, b"pending merge").unwrap();
+        book.discard_empty_tail(&root, "room", &dir, &last).unwrap();
+        assert_eq!(book.list(&root, "room").unwrap()[0].parts.len(), 1);
+        fs::remove_file(fragment).unwrap();
+        book.discard_empty_tail(&root, "room", &dir, &last).unwrap();
+        assert!(book.list(&root, "room").unwrap()[0].parts.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn offline_deadline_survives_restart_and_distinguishes_same_day_shows() {

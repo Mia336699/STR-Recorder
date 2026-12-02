@@ -6,7 +6,7 @@
 
 ## 安装
 
-在本仓库 Releases 下载 `STR-Recorder-0.3.21-arm64.dmg`，将 STR Recorder 拖到 Applications 后启动。
+在本仓库 Releases 下载对应版本的 Apple Silicon DMG，将 STR Recorder 拖到 Applications 后启动。
 
 - Apple Silicon，macOS 26 或以上；暂不支持 Intel Mac。
 - 随包提供 FFmpeg、ffprobe 和四个后处理模块，运行时不需要 Node.js、Rust、Homebrew 或网页服务。
@@ -15,7 +15,7 @@
 
 ## 功能
 
-- 自动和手动生成的精选保存到对应直播间的「精选」子目录，可直接从录制列表播放。可定位的旧精选会在升级启动时迁移。
+- 自动精选默认开启，新场次最终精选保存到直播间的「精选/YYYY-MM-DD」。封场且成片通过完整校验后永久删除本场原录像。手动精选保存在「精选」，保留原片。
 - 自动精选按场次累计录制时间，每满一小时或确认下播后更新。首次使用需安装本机检测模型，安装脚本随 DMG 提供。
 - 移除主播保留已录视频和待合并分片，合并失败可从录制列表重试。
 - 直播预览支持每路音量、窗口内放大和窗口置顶。退出放大时自动取消置顶。

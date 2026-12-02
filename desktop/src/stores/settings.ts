@@ -67,7 +67,7 @@ export const useSettingsStore = defineStore("settings", () => {
 		output_dir: "",
 		poll_interval_secs: 30,
 		auto_record: true,
-		auto_highlights: false,
+		auto_highlights: true,
 		api_proxy_url: null,
 		cdn_proxy_url: null,
 		sc_mirror_url: null,

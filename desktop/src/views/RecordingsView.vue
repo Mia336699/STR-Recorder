@@ -348,7 +348,7 @@
         id: string;
         sources: string[];
         session_id?: string | null;
-        phase: "waiting" | "analysis" | "export" | "empty" | "failed" | "done";
+        phase: "waiting" | "analysis" | "export" | "empty" | "failed" | "cleanup" | "done";
         progress: number;
         detail: string | null;
         output: string | null;
@@ -418,10 +418,11 @@
         const stage = t(`highlights.${job.phase}`);
         return job.phase === "analysis" || job.phase === "export" ? `${stage} ${job.progress}%` : stage;
     }
-    function playHighlights(job: HighlightJob, source: RecordingFile) {
+    function playHighlights(job: HighlightJob, source?: RecordingFile) {
         if (!job.output) return;
         playbackFiles.value = [{
-            ...source, path: job.output, name: t("highlights.title"),
+            size_bytes: 0, started_at: "", is_recording: false,
+            ...source, path: job.output, name: job.output.split("/").slice(-3).join("/"),
             video_duration_secs: null, record_duration_secs: null,
         }];
     }
@@ -433,6 +434,7 @@
         unlisteners.push(await on("highlights-status", payload => {
             const job = payload as HighlightJob;
             highlightJobs.value[job.id] = job;
+            if (job.phase === "done") void load();
         }));
         const listed = await call<HighlightJob[]>("list_highlights").catch(() => []);
         for (const job of listed) {
@@ -745,6 +747,14 @@
             && `${group.platform} ${group.username} ${file.name}`.toLowerCase().includes(term));
         return {...group,files:list,totalSize:list.reduce((sum,f)=>sum+f.size_bytes,0),hasRecording:list.some(f=>f.is_recording)};
     }).filter(g=>g.files.length));
+    const exportedJobs = computed(() => {
+        if (!["all", "highlights"].includes(fileFilter.value)) return [];
+        const linked = new Set(Object.values(groupHighlights.value).map(job => job?.id));
+        const term = query.value.trim().toLowerCase();
+        return allHighlightJobs.value.filter(job => job.output &&
+            (fileFilter.value === "highlights" || !linked.has(job.id)) &&
+            job.output.toLowerCase().includes(term)).sort((a, b) => b.output!.localeCompare(a.output!));
+    });
     function playGroup(group:RecordingGroup){playbackFiles.value=group.files.filter(canPlay);}
     function playSelected(){playbackFiles.value=groups.value.flatMap(g=>g.files).filter(f=>selected.value.has(f.path)&&canPlay(f));}
     function date(value:string,timeOnly=false){const d=new Date(value);return Number.isFinite(d.getTime()) ? new Intl.DateTimeFormat(locale.value,timeOnly ? {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false} : {year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(d) : t('ui.noData');}
@@ -873,8 +883,14 @@
     <span class="subtle-tag">{{ t('ui.fileOrder') }}</span>
   </div>
   <div v-if="selectedCount" class="file-selection"><span>{{ t('recordings.subtitle.selected',{count:selectedCount}) }}</span><Button variant="ghost" size="sm" @click="selected.clear()">{{ t('ui.clearSelection') }}</Button><span class="flex-1" /><Button variant="outline" size="sm" @click="playSelected"><Play class="size-4" />{{ t('ui.playSelected') }}</Button><Button variant="outline" size="sm" :disabled="!ppSelectableCount" @click="postProcessSelected">{{ t('recordings.actions.postprocess') }}</Button><Button variant="destructive" size="sm" @click="deleteSelected">{{ t('recordings.actions.delete') }}</Button></div>
-  <div v-if="loading && !files.length" class="empty-state" role="status"><Loader2 class="animate-spin" />{{ t('recordings.loading') }}</div>
-  <div v-else-if="!files.length" class="empty-state"><FolderOpen /><h2>{{ t('recordings.empty') }}</h2></div>
+  <section v-for="job in exportedJobs" :key="job.id" class="recording-group">
+    <div class="recording-group-head"><strong>{{ job.output?.split('/精选/')[0]?.split('/').pop() }}</strong>
+      <small>{{ job.output?.split('/精选/').pop() }}</small><span class="flex-1" />
+      <Button variant="outline" size="sm" @click="playHighlights(job)"><Play class="size-4" />{{ t('highlights.play') }}</Button>
+    </div>
+  </section>
+  <div v-if="loading && !files.length && !exportedJobs.length" class="empty-state" role="status"><Loader2 class="animate-spin" />{{ t('recordings.loading') }}</div>
+  <div v-else-if="!files.length && !exportedJobs.length" class="empty-state"><FolderOpen /><h2>{{ t('recordings.empty') }}</h2></div>
   <template v-else>
    <section v-for="group in visibleGroups" :key="group.key" class="recording-group">
     <header class="recording-group-head"><Checkbox :aria-label="`${t('ui.selectGroup')} ${group.username}`" :model-value="getGroupChecked(group)" :disabled="!group.files.some(canPlay)" @update:model-value="setGroupChecked(group)" /><button class="collapse-control" :aria-expanded="!collapsedGroups.has(group.key)" :aria-label="`${t('ui.toggleGroup')} ${group.username}`" @click="toggleGroup(group.key)"><ChevronRight v-if="collapsedGroups.has(group.key)" class="size-4" /><ChevronDown v-else class="size-4" /></button><div class="recording-group-title"><strong>{{ group.username }} <span class="platform-mark" :class="{cb:group.platform==='Chaturbate'}">{{ group.platform[0] }}</span><span v-if="group.hasRecording" class="recording-pill">● {{ t('ui.recording') }}</span></strong><small>{{ t('ui.groupStarted',{time:date(group.started_at)}) }}</small></div><span class="recording-group-size">{{ t('ui.groupSize',{count:group.files.length,size:formatSize(group.totalSize)}) }}</span><Button variant="outline" size="sm" :disabled="!group.files.some(canPlay)" @click="playGroup(group)"><Play class="size-4" />{{ t('ui.sequential') }}</Button></header>
@@ -891,7 +907,7 @@
      <tr v-for="f in group.files" :key="f.path"><td><Checkbox :aria-label="`${t('ui.selectFile')} ${f.name}`" :model-value="getFileChecked(f.path)" :disabled="!canPlay(f)" @update:model-value="setFileChecked(f.path)" /></td><td><button class="file-name-button" :title="f.name" @click="detailPath=f.path"><span class="media-file-icon">{{ f.name.split('.').pop()?.toUpperCase() }}</span><span><strong>{{ f.name }}</strong><small v-if="recordingName(f).part != null">{{ t('ui.part',{n:String(recordingName(f).part).padStart(2,'0')}) }}</small><small v-else>{{ group.platform }}</small></span></button></td><td :title="date(f.started_at)">{{ date(f.started_at,true) }}<small v-if="new Date(f.started_at).toDateString() !== new Date(group.started_at).toDateString()" class="block text-[10px] text-muted-foreground">{{ new Date(f.started_at).toLocaleDateString(locale) }}</small></td><td>{{ f.is_recording ? formatDuration(elapsed[f.path] ?? f.record_duration_secs ?? 0) : f.video_duration_secs != null ? formatDuration(f.video_duration_secs) : '—' }}</td><td>{{ formatSize(f.size_bytes) }}</td><td><span class="file-status" :class="`tone-${status(f).tone}`">{{ status(f).label }}</span><small v-if="legacyFileHighlight(f)" class="block text-muted-foreground" :title="legacyFileHighlight(f)?.detail || ''">{{ highlightLabel(legacyFileHighlight(f)!) }}</small></td><td><div class="file-row-actions"><button type="button" :disabled="!canPlay(f)" :aria-label="`${t('recordings.actions.play')} ${f.name}`" :title="t('recordings.actions.play')" @click="openFile(f.path)"><Play class="size-3.5" /></button><ActionMenu :label="`${f.name} · ${t('ui.more')}`" :items="fileActions(f)" @select="fileAction($event,f)" /></div></td></tr>
     </tbody></table>
    </section>
-   <div v-if="!visibleGroups.length" class="empty-state"><Search /><h2>{{ t('ui.noFilesMatch') }}</h2><Button variant="outline" @click="query='';fileFilter='all'">{{ t('ui.clearFilters') }}</Button></div>
+   <div v-if="!visibleGroups.length && !exportedJobs.length" class="empty-state"><Search /><h2>{{ t('ui.noFilesMatch') }}</h2><Button variant="outline" @click="query='';fileFilter='all'">{{ t('ui.clearFilters') }}</Button></div>
    <footer class="page-note"><span>{{ t('ui.fileOrder') }}</span><span>{{ t('ui.detailsHint') }}</span></footer>
   </template>
   <RecordingDetails v-if="detailFile && detailGroup" :file="detailFile" :group="detailGroup" :stats="segmentStats[detailFile.path]" :speed="recordingSpeed[detailFile.path]" :outputs="moduleOutputs[detailFile.path]" :processing="status(detailFile).label" @close="detailPath=null" @play="playbackFiles=[$event];detailPath=null" @preview="openModuleOutput(detailFile.path,'contact_sheet')" />

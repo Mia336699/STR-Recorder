@@ -87,6 +87,8 @@ pub struct Settings {
     pub auto_record: bool,
     #[serde(default)]
     pub auto_highlights: bool,
+    #[serde(default)]
+    pub highlight_defaults_applied: bool,
     /// Stripchat API 代理地址 / Stripchat API proxy URL
     pub api_proxy_url: Option<String>,
     /// CDN 分片下载代理地址 / CDN segment download proxy URL
@@ -171,6 +173,15 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+impl Settings {
+    fn apply_highlight_defaults(&mut self) -> bool {
+        if self.highlight_defaults_applied { return false; }
+        self.auto_highlights = true;
+        self.highlight_defaults_applied = true;
+        true
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         // 默认输出目录为可执行文件同目录下的 recordings 文件夹
@@ -181,7 +192,8 @@ impl Default for Settings {
             output_dir,
             poll_interval_secs: 30,
             auto_record: true,
-            auto_highlights: false,
+            auto_highlights: true,
+            highlight_defaults_applied: true,
             api_proxy_url: None,
             cdn_proxy_url: None,
             sc_mirror_url: None,
@@ -272,9 +284,12 @@ impl AppState {
             fs::read_to_string(config_dir.join(name)).ok()
         };
 
-        let settings: Settings = load_json("settings.json")
+        let mut settings: Settings = load_json("settings.json")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if settings.apply_highlight_defaults() {
+            crate::recording::highlights::atomic_json(&config_dir.join("settings.json"), &settings)?;
+        }
         let streamers: Vec<StreamerData> = load_json("streamers.json")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
@@ -346,7 +361,8 @@ impl AppState {
     /// Update settings and save to disk, also ensuring the new output directory exists.
     /// If poll_interval_secs changed, notify the monitor to restart its timer with the new interval.
     /// If mouflon_sync_url or mouflon_sync_token changed, notify the sync scheduler to trigger immediately.
-    pub fn update_settings(&self, settings: Settings) -> Result<()> {
+    pub fn update_settings(&self, mut settings: Settings) -> Result<()> {
+        settings.highlight_defaults_applied = true;
         fs::create_dir_all(&settings.output_dir)?;
         let old = self.data.read().settings.clone();
         let poll_interval_changed = old.poll_interval_secs != settings.poll_interval_secs;
@@ -848,5 +864,22 @@ pub async fn schedule_mouflon_sync(
                 tracing::info!("Mouflon sync: settings changed, triggering immediate sync");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod highlight_settings_tests {
+    use super::*;
+    #[test]
+    fn old_settings_upgrade_once_then_preserve_opt_out() {
+        assert!(Settings::default().auto_highlights);
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("highlight_defaults_applied");
+        old["auto_highlights"] = false.into();
+        let mut settings: Settings = serde_json::from_value(old).unwrap();
+        assert!(settings.apply_highlight_defaults() && settings.auto_highlights);
+        settings.auto_highlights = false;
+        let mut reloaded: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!reloaded.apply_highlight_defaults() && !reloaded.auto_highlights);
     }
 }
