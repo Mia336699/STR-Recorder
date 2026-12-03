@@ -80,6 +80,8 @@ export default {
 		stopRecording: "停止",
 		autoRecord: "自动",
 		autoRecordTitle: "上线自动录制",
+		openInBrowser: "在浏览器打开直播间",
+		openInBrowserFailed: "无法打开浏览器，请检查系统默认浏览器设置。",
 		removeTitle: "移除主播",
 		streamUrl: "转发流地址",
 		streamUrlHint: "直接用播放器打开此地址即可播放",

@@ -80,6 +80,8 @@ export default {
 		stopRecording: "Stop",
 		autoRecord: "Auto",
 		autoRecordTitle: "Auto-record when online",
+		openInBrowser: "Open room in browser",
+		openInBrowserFailed: "Could not open the browser. Check your default browser settings.",
 		removeTitle: "Remove streamer",
 		streamUrl: "Stream URL",
 		streamUrlHint: "Open this URL directly in any player to watch",

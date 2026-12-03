@@ -18,6 +18,14 @@ export function roomIdentity(input: string, platform: RoomPlatform = "stripchat"
 }
 export const roomDisplayName = (name: string) => name.replace(/^chaturbate~/, "");
 export const roomPlatform = (name: string) => name.startsWith("chaturbate~") ? "Chaturbate" : "Stripchat";
+export function publicRoomUrl(identity: string): string | null {
+  if (roomIdentity(identity) !== identity) return null;
+
+  const name = roomDisplayName(identity);
+  return roomPlatform(identity) === "Chaturbate"
+    ? `https://chaturbate.com/${name}/`
+    : `https://stripchat.com/${name}`;
+}
 export type RoomFilter = "all" | "online" | "recording" | "watching";
 export interface RoomRow { username: string; is_online: boolean; is_recording: boolean }
 export function matchesRoom(room: RoomRow, query: string, filter: RoomFilter, watching: ReadonlySet<string>): boolean {

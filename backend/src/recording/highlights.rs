@@ -938,38 +938,53 @@ impl ScanCache {
     }
 }
 
+const EVENT_TAIL: f64 = 8.0;
+const SHORT_HIT_DURATION: f64 = 10.0;
+const SHORT_EXTRA_CONTEXT: f64 = 5.0;
+const SAMPLE_DURATION: f64 = 0.5;
+
 #[derive(Default)]
 struct Gate {
     recent: VecDeque<Option<f64>>,
     event: Option<(f64, f64)>,
+    region_hits: Vec<(f64, f64)>,
     ranges: Vec<(f64, f64)>,
     start: f64,
 }
 
 impl Gate {
-    fn close(&mut self, limit: f64) {
-        if let Some((start, hit)) = self.event.take() {
-            let end = (hit + 8.0).min(limit);
-            if let Some(last) = self.ranges.last_mut()
-                && last.1 > self.start
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else if end > start {
-                self.ranges.push((start, end));
-            }
-        }
+    fn finish_event(&mut self) {
+        self.region_hits.extend(self.event.take());
     }
 
     fn boundary(&mut self, time: f64) {
-        self.close(time);
+        self.finish_event();
+        let first_range = self.ranges.len();
+        for (first, last) in self.region_hits.drain(..) {
+            let hit_duration = (last + SAMPLE_DURATION).min(time) - first;
+            let extra = if hit_duration < SHORT_HIT_DURATION { SHORT_EXTRA_CONTEXT } else { 0.0 };
+            let start = (first - 5.0 - extra).max(self.start);
+            let end = (last + EVENT_TAIL + extra).min(time);
+            if end <= start {
+                continue;
+            }
+            // Merge only within the current uninterrupted region, even at a shared boundary.
+            if self.ranges.len() > first_range
+                && let Some(previous) = self.ranges.last_mut()
+                && start <= previous.1
+            {
+                previous.1 = previous.1.max(end);
+            } else {
+                self.ranges.push((start, end));
+            }
+        }
         self.recent.clear();
         self.start = time;
     }
 
     fn sample(&mut self, time: f64, hit: bool) {
-        if self.event.is_some_and(|(_, last)| time > last + 8.0) {
-            self.close(time);
+        if self.event.is_some_and(|(_, last)| time > last + EVENT_TAIL) {
+            self.finish_event();
             self.recent.clear();
         }
         self.recent.push_back(hit.then_some(time));
@@ -984,7 +999,7 @@ impl Gate {
         } else {
             let mut hits = self.recent.iter().flatten();
             if let (Some(first), Some(_)) = (hits.next(), hits.next()) {
-                self.event = Some(((first - 5.0).max(self.start), time));
+                self.event = Some((*first, time));
             }
         }
     }
@@ -1468,7 +1483,70 @@ mod tests {
             gate.sample(time, matches!(frame, 16 | 18 | 36 | 37 | 52 | 53 | 97));
         }
         gate.boundary(50.0);
-        assert_eq!(gate.ranges, [(3.0, 25.0), (25.0, 34.5)]);
+        assert_eq!(gate.ranges, [(0.0, 25.0), (25.0, 39.5)]);
+    }
+
+    #[test]
+    fn applies_extra_context_only_below_ten_seconds() {
+        // Each hit sample represents 0.5 seconds.
+        for (hit_frames, expected) in [
+            (19, (5.0, 37.0)),
+            (20, (10.0, 32.5)),
+            (21, (10.0, 33.0)),
+        ] {
+            let mut gate = Gate::default();
+            for frame in 0..100 {
+                gate.sample(frame as f64 / 2.0, (30..30 + hit_frames).contains(&frame));
+            }
+            gate.boundary(50.0);
+            assert_eq!(gate.ranges, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn exports_short_hit_with_context_across_two_continuous_parts() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("str-short-context-{}", rand::random::<u64>()));
+        let room = root.join("room");
+        fs::create_dir_all(&room).unwrap();
+        let first = room.join("first.mp4");
+        let second = room.join("second.mp4");
+        let mut synth = ffmpeg();
+        synth.args(["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10", "-f", "lavfi", "-i",
+            "sine=frequency=440", "-t", "15", "-c:v", "libx264", "-c:a", "aac"]).arg(&first);
+        checked(synth, "generate synthetic source").await.unwrap();
+        fs::copy(&first, &second).unwrap();
+
+        let shows = super::super::shows::Shows::default();
+        let first_part = shows.register(&root, "room", &first.with_extension(""), None).unwrap();
+        let second_part = shows.register(&root, "room", &second.with_extension(""),
+            Some(&first_part.timeline)).unwrap();
+        first_part.timeline.attach(&first.with_extension(""), "mp4").unwrap();
+        second_part.timeline.attach(&second.with_extension(""), "mp4").unwrap();
+
+        let manager = Highlights::default();
+        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let show = shows.list(&root, "room").unwrap().remove(0);
+        let job = manager.enqueue_show(&root, &show, vec![first.clone(), second.clone()],
+            30.0, None, &emitter).unwrap().unwrap();
+        // Identical model-cache format to production, with a confirmed hit at 12.0–12.5s.
+        let mut hits = vec![b'0'; 30];
+        hits[24..26].fill(b'1');
+        for (index, (source, frames)) in [(&first, hits), (&second, vec![b'0'; 30])].into_iter().enumerate() {
+            let cache = Highlights::work_root(&root).join(format!("{}-scan-{index}.cache", job.id));
+            ScanCache::write(&cache, source, frames).unwrap();
+        }
+        manager.run(&root, job, Some(30.0), || true, &emitter).await;
+        let finished = manager.list(&root).remove(0);
+        assert_eq!(finished.phase, "done", "{:?}", finished.detail);
+        let export = finished.output.unwrap();
+        let media = Media::read(&export).await.unwrap();
+        assert!((media.duration - 23.5).abs() < 0.25, "duration {}", media.duration);
+        assert!(first.is_file() && second.is_file());
+        let mut decode = ffmpeg_command();
+        decode.args(["-xerror", "-i"]).arg(export).args(["-map", "0:v", "-map", "0:a", "-f", "null", "-"]);
+        checked(decode, "decode expanded clip with audio").await.unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

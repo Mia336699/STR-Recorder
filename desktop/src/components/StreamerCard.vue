@@ -1,16 +1,36 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { StreamerEntry } from "@/stores/streamers";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "vue-i18n";
-import { roomDisplayName, roomPlatform } from "@/lib/rooms";
+import { publicRoomUrl, roomDisplayName, roomPlatform } from "@/lib/rooms";
+import { useNotify } from "@/composables/useNotify";
 import { livePreviews } from "@/composables/useLivePreviews";
 import LivePreviewPicture from "./LivePreviewPicture.vue";
 import ActionMenu from "./ActionMenu.vue";
 const props = defineProps<{streamer:StreamerEntry; stopping?: boolean}>();
 const emit = defineEmits<{remove:[]; start:[]; stop:[]; 'toggle-auto':[enabled:boolean]}>();
 const { t } = useI18n();
+const { toast } = useNotify();
+const browserUrl = computed(() => props.streamer.is_online ? publicRoomUrl(props.streamer.username) : null);
+const actions = computed(() => [
+  ...(browserUrl.value ? [{ key: 'open-room', label: t('streamerCard.openInBrowser') }] : []),
+  { key: 'remove', label: t('streamerCard.removeTitle'), danger: true },
+]);
+
+async function selectAction(key: string) {
+  if (key === 'remove') {
+    emit('remove');
+  } else if (key === 'open-room' && browserUrl.value) {
+    try {
+      await openUrl(browserUrl.value);
+    } catch {
+      toast(t('streamerCard.openInBrowserFailed'), 'error');
+    }
+  }
+}
 const displayName = computed(() => roomDisplayName(props.streamer.username));
 const writing = computed(() => props.streamer.is_recording);
 const platform = computed(() => roomPlatform(props.streamer.username));
@@ -24,7 +44,7 @@ const watching = computed(() => { const e = livePreviews.entries.get(props.strea
       <span v-if="!streamer.is_online && streamer.status" class="stale-note">{{ t('ui.stale') }}</span>
     </div>
     <div class="streamer-body"><div class="streamer-identity">
-      <div class="streamer-name"><strong :title="displayName">{{ displayName }}</strong><ActionMenu :label="`${displayName} · ${t('ui.more')}`" :items="[{key:'remove',label:t('streamerCard.removeTitle'),danger:true}]" @select="emit('remove')" /></div>
+      <div class="streamer-name"><strong :title="displayName">{{ displayName }}</strong><ActionMenu :label="`${displayName} · ${t('ui.more')}`" :items="actions" @select="selectAction" /></div>
       <div class="streamer-meta"><span class="platform-mark" :class="{cb:platform === 'Chaturbate'}">{{ platform[0] }}</span><span>{{ platform }}</span><span class="streamer-state" :class="{rec:writing}">{{ writing ? `● ${t('streamerCard.recording')}` : streamer.is_online ? t('ui.online') : streamer.status ? t('streamerCard.offline') : t('common.loading') }}</span></div>
     </div><div class="streamer-actions">
       <button type="button" :class="{stop:streamer.is_recording}" :disabled="stopping || (!streamer.is_recording && !streamer.is_recordable)" :title="!streamer.is_recordable ? streamer.status : ''" @click="streamer.is_recording ? emit('stop') : emit('start')">{{ stopping ? t('clips.stopping') : streamer.is_recording ? `■ ${t('streamerCard.stopRecording')}` : `● ${t('streamerCard.startRecording')}` }}</button>

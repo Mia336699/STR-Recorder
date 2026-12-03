@@ -52,6 +52,6 @@
 
 首次在另一台 Mac 使用时，双击 DMG 内的「安装免费检测模型.command」。安装需要 uv 或带 venv 的 Python 3.11，以及首次下载依赖时的网络连接。安装之后在本机分析。
 
-NudeNet 检测三类裸露，JoyTag Q8 检测口交、性交和自慰。按每秒两帧分析，确认命中后留约五秒前导和八秒尾声，再合并重叠时段。录制列表显示排队、分析、导出和结果。模型可能误判，原片可用于回看和重试。
+NudeNet 检测三类裸露，JoyTag Q8 检测口交、性交和自慰。按每秒两帧分析，确认命中后保留前 5 秒和后 8 秒。命中画面不足 10 秒时，前后各再延长 5 秒，使用连续原录像中可用的画面，并合并重叠时段。录制列表显示排队、分析、导出和结果。模型可能误判，原片可用于回看和重试。
 
 模型来源见 [NudeNet](https://github.com/notAI-tech/NudeNet)、[JoyTag](https://huggingface.co/fancyfeast/joytag) 和 [JoyTag Q8 ONNX](https://huggingface.co/IamTheStormThatIsApproaching/joytag-onnx-Q8_0-quantized)。
