@@ -348,6 +348,8 @@
         id: string;
         sources: string[];
         session_id?: string | null;
+        day?: { room: string; date: string } | null;
+        previous_highlights?: string[];
         phase: "waiting" | "analysis" | "export" | "empty" | "failed" | "cleanup" | "done";
         progress: number;
         detail: string | null;
@@ -365,11 +367,12 @@
     }
     function legacyHighlight(paths: string[]) {
         return Object.values(highlightJobs.value).find(job =>
-            !job.session_id && job.sources.length === paths.length &&
+            !job.day && !job.session_id && job.sources.length === paths.length &&
             paths.every(path => job.sources.includes(path)));
     }
     function automaticHighlight(group: RecordingGroup) {
         const session = group.files[0]?.session_id;
+        if (archiveKey(group.files[0])) return undefined;
         return session ? autoJobs.value.find(job => job.session_id === session) : undefined;
     }
     const groupHighlights = computed(() => Object.fromEntries(groups.value.map(group => [
@@ -431,6 +434,11 @@
 		document.addEventListener("mousemove", onDocMousemove);
 		document.addEventListener("mouseup", onDocMouseup);
 
+        unlisteners.push(await on("archive-migration", (payload) => {
+            void load();
+            const skipped = payload as string[];
+            if (skipped.length) toast(t("highlights.archiveSkipped", { count: skipped.length }), "info");
+        }));
         unlisteners.push(await on("highlights-status", payload => {
             const job = payload as HighlightJob;
             highlightJobs.value[job.id] = job;
@@ -737,7 +745,8 @@
         switch (fileFilter.value) {
             case "recording": return file.is_recording;
             case "processing": return processing(file);
-            case "highlights": return highlightBusy(groupHighlights.value[group.key]) || highlightBusy(legacyFileHighlight(file));
+            case "highlights": return highlightBusy(groupHighlights.value[group.key]) || highlightBusy(legacyFileHighlight(file))
+                || allHighlightJobs.value.some(job => job.day && dayKey(job.day) === archiveKey(file) && (job.output || highlightBusy(job)));
             default: return true;
         }
     }
@@ -747,12 +756,38 @@
             && `${group.platform} ${group.username} ${file.name}`.toLowerCase().includes(term));
         return {...group,files:list,totalSize:list.reduce((sum,f)=>sum+f.size_bytes,0),hasRecording:list.some(f=>f.is_recording)};
     }).filter(g=>g.files.length));
+    function archiveKey(file: RecordingFile | undefined) {
+        const parts = file?.path.replaceAll("\\", "/").split("/") ?? [];
+        const day = parts[parts.length - 2];
+        return day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? `${parts[parts.length - 3]}/${day}` : "";
+    }
+    function dayKey(day: NonNullable<HighlightJob["day"]>) {
+        return `${day.room}/${day.date}`;
+    }
+    const visibleDays = computed(() => {
+        const days = new Map<string, RecordingGroup[]>();
+        for (const group of visibleGroups.value) {
+            const key = archiveKey(group.files[0]) || group.key;
+            const items = days.get(key) ?? [];
+            items.push(group);
+            days.set(key, items);
+        }
+        return [...days].map(([key, groups]) => ({
+            key, groups, date: archiveKey(groups[0]?.files[0]).split("/")[1],
+            job: allHighlightJobs.value.find(job => job.day && dayKey(job.day) === key),
+        }));
+    });
     const exportedJobs = computed(() => {
         if (!["all", "highlights"].includes(fileFilter.value)) return [];
         const linked = new Set(Object.values(groupHighlights.value).map(job => job?.id));
+        const displayed = new Set(visibleDays.value.map(day => day.key));
+        const published = allHighlightJobs.value.filter(job => job.day && job.output);
+        const archived = new Set(published.flatMap(job => [...job.sources, ...(job.previous_highlights ?? [])]));
         const term = query.value.trim().toLowerCase();
         return allHighlightJobs.value.filter(job => job.output &&
-            (fileFilter.value === "highlights" || !linked.has(job.id)) &&
+            (job.day ? fileFilter.value === "highlights" || !displayed.has(dayKey(job.day))
+                : !archived.has(job.output) && !job.sources.some(path => archived.has(path))
+                    && (fileFilter.value === "highlights" || !linked.has(job.id))) &&
             job.output.toLowerCase().includes(term)).sort((a, b) => b.output!.localeCompare(a.output!));
     });
     function playGroup(group:RecordingGroup){playbackFiles.value=group.files.filter(canPlay);}
@@ -770,6 +805,7 @@
         return {label:t('ui.noData'),tone:'muted'};
     }
     function legacyFileHighlight(file: RecordingFile) {
+        if (archiveKey(file)) return undefined;
         const group = groups.value.find(group => group.files.some(source => source.path === file.path));
         if (group?.files.length === 1) return undefined;
         return legacyHighlight([file.path]);
@@ -778,7 +814,7 @@
         {key:'details',label:t('ui.details')},
         ...(moduleOutputs.value[f.path]?.contact_sheet ? [{key:'preview',label:t('ui.previewImage')}] : []),
         ...(f.status === 'merge_error' ? [{key:'retry-merge',label:t('highlights.retryMerge'),disabled:mergingRetries.value.has(f.path)}] : []),
-        ...(groups.value.some(group => group.files.length > 1 && group.files.some(file => file.path === f.path))
+        ...(!archiveKey(f) && groups.value.some(group => group.files.length > 1 && group.files.some(file => file.path === f.path))
             ? [{key:'generate-highlights',label:highlightActionLabel(legacyFileHighlight(f)),disabled:!canPlay(f) || highlightBusy(legacyFileHighlight(f)) || submittingHighlights.value.has(f.path)}] : []),
         ...(legacyFileHighlight(f)?.output
             ? [{key:'play-highlights',label:t('highlights.play')}] : []),
@@ -884,17 +920,27 @@
   </div>
   <div v-if="selectedCount" class="file-selection"><span>{{ t('recordings.subtitle.selected',{count:selectedCount}) }}</span><Button variant="ghost" size="sm" @click="selected.clear()">{{ t('ui.clearSelection') }}</Button><span class="flex-1" /><Button variant="outline" size="sm" @click="playSelected"><Play class="size-4" />{{ t('ui.playSelected') }}</Button><Button variant="outline" size="sm" :disabled="!ppSelectableCount" @click="postProcessSelected">{{ t('recordings.actions.postprocess') }}</Button><Button variant="destructive" size="sm" @click="deleteSelected">{{ t('recordings.actions.delete') }}</Button></div>
   <section v-for="job in exportedJobs" :key="job.id" class="recording-group">
-    <div class="recording-group-head"><strong>{{ job.output?.split('/精选/')[0]?.split('/').pop() }}</strong>
-      <small>{{ job.output?.split('/精选/').pop() }}</small><span class="flex-1" />
+    <div class="recording-group-head"><strong>{{ job.day?.room.replace(/^chaturbate~/, '') ?? job.output?.split('/精选/')[0]?.split('/').pop() }}</strong>
+      <small>{{ job.day?.date ?? job.output?.split('/精选/').pop() }}</small><span class="flex-1" />
       <Button variant="outline" size="sm" @click="playHighlights(job)"><Play class="size-4" />{{ t('highlights.play') }}</Button>
     </div>
   </section>
   <div v-if="loading && !files.length && !exportedJobs.length" class="empty-state" role="status"><Loader2 class="animate-spin" />{{ t('recordings.loading') }}</div>
   <div v-else-if="!files.length && !exportedJobs.length" class="empty-state"><FolderOpen /><h2>{{ t('recordings.empty') }}</h2></div>
   <template v-else>
-   <section v-for="group in visibleGroups" :key="group.key" class="recording-group">
+   <template v-for="day in visibleDays" :key="day.key">
+   <header v-if="day.date" class="recording-group-head">
+     <strong>{{ day.groups[0]?.username }} · {{ day.date }}</strong>
+     <small v-if="day.job" role="status" :title="day.job.detail || ''">{{ highlightLabel(day.job) }}</small>
+     <span class="flex-1" />
+     <Button v-if="day.groups.some(group => fullGroup(group).files.some(canPlay))" variant="outline" size="sm"
+       :disabled="highlightBusy(day.job)"
+       @click="generateHighlights(day.groups.flatMap(group => fullGroup(group).files), true)">{{ highlightActionLabel(day.job) }}</Button>
+     <Button v-if="day.job?.output" variant="outline" size="sm" @click="playHighlights(day.job)">{{ t('highlights.playDay') }}</Button>
+   </header>
+   <section v-for="group in day.groups" :key="group.key" class="recording-group">
     <header class="recording-group-head"><Checkbox :aria-label="`${t('ui.selectGroup')} ${group.username}`" :model-value="getGroupChecked(group)" :disabled="!group.files.some(canPlay)" @update:model-value="setGroupChecked(group)" /><button class="collapse-control" :aria-expanded="!collapsedGroups.has(group.key)" :aria-label="`${t('ui.toggleGroup')} ${group.username}`" @click="toggleGroup(group.key)"><ChevronRight v-if="collapsedGroups.has(group.key)" class="size-4" /><ChevronDown v-else class="size-4" /></button><div class="recording-group-title"><strong>{{ group.username }} <span class="platform-mark" :class="{cb:group.platform==='Chaturbate'}">{{ group.platform[0] }}</span><span v-if="group.hasRecording" class="recording-pill">● {{ t('ui.recording') }}</span></strong><small>{{ t('ui.groupStarted',{time:date(group.started_at)}) }}</small></div><span class="recording-group-size">{{ t('ui.groupSize',{count:group.files.length,size:formatSize(group.totalSize)}) }}</span><Button variant="outline" size="sm" :disabled="!group.files.some(canPlay)" @click="playGroup(group)"><Play class="size-4" />{{ t('ui.sequential') }}</Button></header>
-    <div v-if="groupHighlights[group.key] || fullGroup(group).files.some(canPlay)" class="flex items-center gap-2 px-4 py-2">
+    <div v-if="!day.date && (groupHighlights[group.key] || fullGroup(group).files.some(canPlay))" class="flex items-center gap-2 px-4 py-2">
       <small v-if="groupHighlights[group.key]" role="status" :title="groupHighlights[group.key]?.detail || ''">{{ highlightLabel(groupHighlights[group.key]!) }}</small>
       <Button v-if="fullGroup(group).files.some(canPlay)" variant="outline" size="sm"
         :disabled="highlightBusy(groupHighlights[group.key]) || fullGroup(group).files.some(file => submittingHighlights.has(file.path))"
@@ -907,6 +953,7 @@
      <tr v-for="f in group.files" :key="f.path"><td><Checkbox :aria-label="`${t('ui.selectFile')} ${f.name}`" :model-value="getFileChecked(f.path)" :disabled="!canPlay(f)" @update:model-value="setFileChecked(f.path)" /></td><td><button class="file-name-button" :title="f.name" @click="detailPath=f.path"><span class="media-file-icon">{{ f.name.split('.').pop()?.toUpperCase() }}</span><span><strong>{{ f.name }}</strong><small v-if="recordingName(f).part != null">{{ t('ui.part',{n:String(recordingName(f).part).padStart(2,'0')}) }}</small><small v-else>{{ group.platform }}</small></span></button></td><td :title="date(f.started_at)">{{ date(f.started_at,true) }}<small v-if="new Date(f.started_at).toDateString() !== new Date(group.started_at).toDateString()" class="block text-[10px] text-muted-foreground">{{ new Date(f.started_at).toLocaleDateString(locale) }}</small></td><td>{{ f.is_recording ? formatDuration(elapsed[f.path] ?? f.record_duration_secs ?? 0) : f.video_duration_secs != null ? formatDuration(f.video_duration_secs) : '—' }}</td><td>{{ formatSize(f.size_bytes) }}</td><td><span class="file-status" :class="`tone-${status(f).tone}`">{{ status(f).label }}</span><small v-if="legacyFileHighlight(f)" class="block text-muted-foreground" :title="legacyFileHighlight(f)?.detail || ''">{{ highlightLabel(legacyFileHighlight(f)!) }}</small></td><td><div class="file-row-actions"><button type="button" :disabled="!canPlay(f)" :aria-label="`${t('recordings.actions.play')} ${f.name}`" :title="t('recordings.actions.play')" @click="openFile(f.path)"><Play class="size-3.5" /></button><ActionMenu :label="`${f.name} · ${t('ui.more')}`" :items="fileActions(f)" @select="fileAction($event,f)" /></div></td></tr>
     </tbody></table>
    </section>
+   </template>
    <div v-if="!visibleGroups.length && !exportedJobs.length" class="empty-state"><Search /><h2>{{ t('ui.noFilesMatch') }}</h2><Button variant="outline" @click="query='';fileFilter='all'">{{ t('ui.clearFilters') }}</Button></div>
    <footer class="page-note"><span>{{ t('ui.fileOrder') }}</span><span>{{ t('ui.detailsHint') }}</span></footer>
   </template>

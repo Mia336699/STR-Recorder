@@ -7,3 +7,5 @@ pub mod naming;
 pub mod highlights;
 
 mod shows;
+
+pub(crate) mod archive;

@@ -123,6 +123,7 @@ fn collect_from_meta(
                     }
                 }
             }
+            if crate::recording::archive::is_daily_export(&video_path) { continue; }
             let timeline = crate::recording::highlights::Timeline::from_video(&video_path)
                 .or_else(|| crate::recording::highlights::Timeline::for_directory(&video_path.with_extension("")));
 

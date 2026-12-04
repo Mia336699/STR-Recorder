@@ -1,61 +1,59 @@
-"""Private STR worker for local NudeNet and quantized JoyTag inference."""
+"""Private STR worker for local Nevermore Big body detection."""
 import argparse
+import ast
 import json
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from nudenet import NudeDetector
 
-BODY = {"FEMALE_BREAST_EXPOSED": "breast", "FEMALE_GENITALIA_EXPOSED": "vulva",
-        "MALE_GENITALIA_EXPOSED": "male_genitals"}
-ACTIONS = {"fellatio": "oral", "cunnilingus": "oral", "vaginal": "intercourse",
-           "anal": "intercourse", "masturbation": "masturbation",
-           "female_masturbation": "masturbation", "male_masturbation": "masturbation"}
-LABELS = sorted(set(BODY.values()) | set(ACTIONS.values()))
-MEAN = np.array([0.48145466, 0.45782750, 0.40821073], dtype=np.float32)
-STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
-SIDE = 448
+TARGET_CLASSES = {
+    "breasts": {"female_breast_exposed"},
+    "genitals": {"penis_exposed", "vagina_exposed"},
+}
+LABELS = sorted(TARGET_CLASSES)
+SIDE = 640
+THRESHOLD = 0.15
 
 
-class Models:
+class Detector:
     def __init__(self, directory):
-        self.nude = NudeDetector()
         options = ort.SessionOptions()
         options.intra_op_num_threads = 4
-        self.joy = ort.InferenceSession(str(directory / "joytag-Q8_0.onnx"), options,
-                                        providers=["CPUExecutionProvider"])
-        tags = (directory / "top_tags.txt").read_text().splitlines()
-        if self.joy.get_outputs()[0].shape[-1] != len(tags):
-            raise ValueError("JoyTag label count mismatch")
-        self.indices = [(tags.index(tag), label) for tag, label in ACTIONS.items()]
-        blank = np.zeros((1, SIDE, SIDE, 3), dtype=np.uint8)
-        self.predict(blank)
-
-    def actions(self, frames):
-        rgb = frames[..., ::-1].astype(np.float32) / 255.0
-        tensor = np.ascontiguousarray(((rgb - MEAN) / STD).transpose(0, 3, 1, 2))
-        logits = self.joy.run(None, {"input": tensor})[0]
-        # logit >= 0 is equivalent to sigmoid(logit) >= 0.5.
-        return [{label for idx, label in self.indices if row[idx] >= 0} for row in logits]
+        self.session = ort.InferenceSession(
+            str(directory / "det_v2_big_640.onnx"), options,
+            providers=["CPUExecutionProvider"],
+        )
+        model_input, = self.session.get_inputs()
+        if model_input.type != "tensor(float)" or model_input.shape != [1, 3, SIDE, SIDE]:
+            raise ValueError("Unexpected Nevermore input format")
+        self.input_name = model_input.name
+        names = ast.literal_eval(self.session.get_modelmeta().custom_metadata_map["names"])
+        self.indices = {
+            label: sorted(index + 4 for index, name in names.items() if name in classes)
+            for label, classes in TARGET_CLASSES.items()
+        }
+        if any(len(self.indices[label]) != len(classes) for label, classes in TARGET_CLASSES.items()):
+            raise ValueError("Missing Nevermore body classes")
+        self.predict(np.zeros((1, SIDE, SIDE, 3), dtype=np.uint8))
 
     def predict(self, frames):
         result = []
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            for start in range(0, len(frames), 4):
-                batch = frames[start:start + 4]
-                actions = pool.submit(self.actions, batch)
-                bodies = self.nude.detect_batch(list(batch))
-                for detected, tags in zip(bodies, actions.result(), strict=True):
-                    tags.update(BODY[d["class"]] for d in detected
-                                if d["class"] in BODY and d["score"] >= 0.5)
-                    result.append(sorted(tags))
+        for frame in frames:
+            tensor = np.ascontiguousarray(
+                frame[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32
+            ) / 255.0
+            # Output is four box coordinates followed by per-class scores.
+            predictions, = self.session.run(None, {self.input_name: tensor})
+            scores = predictions[0]
+            result.append([
+                label for label, indices in self.indices.items()
+                if np.any(scores[indices] >= THRESHOLD)
+            ])
         return result
-
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -96,7 +94,7 @@ if __name__ == "__main__":
     parser.add_argument("model_dir", type=Path)
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.models = Models(args.model_dir)
+    server.models = Detector(args.model_dir)
     server.slots = threading.BoundedSemaphore(4)
     print(json.dumps({"port": server.server_port, "labels": LABELS}), flush=True)
 

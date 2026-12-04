@@ -75,6 +75,7 @@ pub struct RecorderManager {
     show_deadlines: parking_lot::Mutex<HashMap<(PathBuf, String), i64>>,
     lifecycle: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
+    archive_ready: AtomicBool,
     pending_tasks: AtomicUsize,
     /// 应用状态 / Application state
     state: Arc<AppState>,
@@ -123,6 +124,7 @@ impl RecorderManager {
             show_deadlines: Default::default(),
             lifecycle: Default::default(),
             shutting_down: AtomicBool::new(false),
+            archive_ready: AtomicBool::new(true),
             pending_tasks: AtomicUsize::new(0),
             state,
             sessions: RwLock::new(HashMap::new()),
@@ -181,14 +183,53 @@ impl RecorderManager {
         });
     }
 
+    pub fn begin_archive_migration(&self) {
+        self.archive_ready.store(false, Ordering::SeqCst);
+    }
+
     pub fn migrate_highlight_exports(&self, emitter: &Arc<dyn Emitter>) {
-        let settings = self.state.get_settings();
-        if settings.auto_highlights {
-            self.highlights.resume_cleanup(std::path::Path::new(&settings.output_dir), emitter);
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        match super::archive::migrate(&output, &self.state) {
+            Ok(skipped) => emitter.emit("archive-migration", &skipped),
+            Err(error) => {
+                tracing::warn!("Recording archive migration: {error}");
+                emitter.emit("archive-migration", &vec![error.to_string()]);
+            }
         }
-        self.highlights.migrate_legacy_exports(
-            std::path::Path::new(&self.state.get_settings().output_dir), emitter,
-        );
+        self.archive_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn refresh_archive_days(self: &Arc<Self>, emitter: &Arc<dyn Emitter>) {
+        use super::archive;
+        let settings = self.state.get_settings();
+        if !settings.auto_highlights { return; }
+        let output = PathBuf::from(settings.output_dir);
+        let mut days = self.highlights.legacy_days(&output);
+        for room in archive::entries(&output) {
+            for directory in archive::entries(&room) {
+                if let Some(day) = archive::Day::from_path(&output, &directory.join("recording")) {
+                    days.insert(day);
+                }
+            }
+        }
+        let mut days: Vec<_> = days.into_iter().collect();
+        days.sort_by(|a, b| b.date.cmp(&a.date).then(a.room.cmp(&b.room)));
+        for day in days {
+            if let Err(error) = self.queue_archive_day(&output, &day, false, emitter) {
+                tracing::warn!("Could not queue archive {} {}: {error}", day.room, day.date);
+            }
+        }
+    }
+
+    fn queue_archive_day(
+        self: &Arc<Self>, output: &std::path::Path, day: &super::archive::Day,
+        force: bool, emitter: &Arc<dyn Emitter>,
+    ) -> Result<()> {
+        if self.shutting_down.load(Ordering::SeqCst) { return Err("Application is shutting down".into()); }
+        if let Some(job) = self.highlights.enqueue_day(output, day, force, emitter)? {
+            self.spawn_highlights(output.to_path_buf(), job, Some((day.room.clone(), 0.0)), emitter.clone());
+        }
+        Ok(())
     }
 
     pub fn refresh_highlights(self: &Arc<Self>, emitter: &Arc<dyn Emitter>) {
@@ -200,51 +241,29 @@ impl RecorderManager {
     }
 
     fn schedule_show(self: &Arc<Self>, output: &std::path::Path, room: &str, emitter: &Arc<dyn Emitter>) {
-        if self.shutting_down.load(Ordering::SeqCst) || !self.state.get_settings().auto_highlights {
+        if !self.archive_ready.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst) || !self.state.get_settings().auto_highlights {
             return;
         }
         let shows = match self.shows.list(output, room) {
             Ok(shows) => shows,
             Err(error) => { tracing::warn!("Could not read broadcasts for {room}: {error}"); return; }
         };
+        let mut dates = HashSet::new();
         for show in shows {
-            if !show.dated_highlights { continue; }
-            if show.sealed {
-                let (paths, seconds, ready) = show.available(output, usize::MAX);
-                let processing = self.state.pp_tasks.read();
-                let inputs_busy = paths.iter().any(|path|
-                    processing.get(path.to_string_lossy().as_ref()).is_some_and(|task| task.is_active()));
-                drop(processing);
-                if ready && !inputs_busy && show.all_parts_ready(&paths) {
-                    self.queue_show_update(output, room, &show, paths, seconds, true, emitter);
-                }
+            let (paths, seconds, ready) = show.available(output, usize::MAX);
+            if paths.is_empty() || !(seconds >= CHECKPOINT || ready && show.offline_checkpoint().is_some()) {
                 continue;
             }
-            if let Some(limit) = show.offline_checkpoint() {
-                let (paths, seconds, ready) = show.available(output, limit);
-                if ready && self.queue_show_update(output, room, &show, paths, seconds, true, emitter) {
-                    continue;
-                }
+            if let Some(date) = super::archive::session_time(&show.id).and_then(super::archive::local_date) {
+                dates.insert(date);
             }
-
-            let (paths, seconds, _) = show.available(output, usize::MAX);
-            self.queue_show_update(output, room, &show, paths, seconds, false, emitter);
         }
-    }
-
-    fn queue_show_update(
-        self: &Arc<Self>, output: &std::path::Path, room: &str, show: &super::shows::Show,
-        paths: Vec<PathBuf>, seconds: f64, offline: bool, emitter: &Arc<dyn Emitter>,
-    ) -> bool {
-        match self.highlights.enqueue_show(output, show, paths, seconds, Some(offline), emitter) {
-            Ok(Some(job)) => {
-                self.spawn_highlights(output.to_owned(), job, Some((room.to_owned(), seconds)), emitter.clone());
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                tracing::warn!("Could not queue broadcast highlights for {room}: {error}");
-                false
+        for date in dates {
+            if let Some(day) = super::archive::Day::new(room, date)
+                && let Err(error) = self.queue_archive_day(output, &day, false, emitter)
+            {
+                tracing::warn!("Could not queue archive for {room}: {error}");
             }
         }
     }
@@ -257,7 +276,16 @@ impl RecorderManager {
         self: &Arc<Self>, paths: Vec<PathBuf>, emitter: Arc<dyn Emitter>,
     ) -> Result<()> {
         let output = PathBuf::from(self.state.get_settings().output_dir);
+        if !self.archive_ready.load(Ordering::SeqCst) { return Err("请等待录像归档完成。".into()); }
         let sources = highlights::validate_sources(&output, paths)?;
+        let root = output.canonicalize()?;
+        let source = &sources[0];
+        let timeline = Timeline::from_video(source);
+        if let Some(day) = super::archive::known_day(&root, source, timeline.as_ref().map(|t| t.session.as_str()))
+            && super::archive::Day::from_path(&root, source).is_some()
+        {
+            return self.queue_archive_day(&root, &day, true, &emitter);
+        }
         self.enqueue_highlights(output, sources, emitter)
     }
 
@@ -265,27 +293,7 @@ impl RecorderManager {
         self: &Arc<Self>, source: PathBuf, emitter: Arc<dyn Emitter>,
     ) -> Result<()> {
         let _lifecycle = self.lifecycle.lock().await;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("Application is shutting down".into());
-        }
-        let output = PathBuf::from(self.state.get_settings().output_dir);
-        let source = crate::commands::recording_cmd::completed_recording_path(&output, &source)?;
-        let room = source.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str())
-            .ok_or("Missing recording room")?;
-        let timeline = Timeline::from_video(&source).ok_or("Missing recording timeline")?;
-        let show = self.shows.list(&output, room)?.into_iter()
-            .find(|show| show.id == timeline.session).ok_or("Broadcast not found")?;
-        let (paths, seconds, _) = show.available(&output, usize::MAX);
-        if !paths.contains(&source) {
-            return Err("请先恢复该场次前面尚未完成的分卷。".into());
-        }
-        if show.dated_highlights {
-            return self.enqueue_highlights(output, paths, emitter);
-        }
-        if let Some(job) = self.highlights.enqueue_show(&output, &show, paths, seconds, None, &emitter)? {
-            self.spawn_highlights(output, job, Some((room.to_owned(), seconds)), emitter);
-        }
-        Ok(())
+        self.generate_highlights(vec![source], emitter)
     }
 
     pub async fn retry_merge(
@@ -303,8 +311,9 @@ impl RecorderManager {
         {
             return Err("没有可重试的录像分片。".into());
         }
-        let room = directory.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str())
-            .ok_or("Missing recording room")?.to_owned();
+        let room = super::archive::Day::from_path(&output, path).map(|day| day.room)
+            .or_else(|| directory.parent()?.file_name()?.to_str().map(str::to_owned))
+            .ok_or("Missing recording room")?;
         if self.is_file_locked(&directory)
             || self.merging_dirs.read().contains(&directory)
             || !self.waiting_merge_dirs.write().insert(directory.clone())
@@ -343,7 +352,7 @@ impl RecorderManager {
         tokio::spawn(async move {
             let _guard = RecordingTaskGuard(manager.clone());
             let seconds = broadcast.as_ref().map(|(_, seconds)| *seconds);
-            manager.highlights.run(&output, job, seconds, || manager.state.get_settings().auto_highlights, &emitter).await;
+            manager.highlights.run(&output, job, seconds, &emitter).await;
             if let Some((room, _)) = broadcast {
                 manager.schedule_show(&output, &room, &emitter);
             }
@@ -458,6 +467,7 @@ impl RecorderManager {
     fn start_session(
         self: &Arc<Self>, username: &str, mut source: Continuation, emitter: Arc<dyn Emitter>,
     ) -> Result<String> {
+        if !self.archive_ready.load(Ordering::SeqCst) { return Err("请等待录像归档完成。".into()); }
         let settings = self.state.get_settings();
         // Serialize admission with shutdown and duplicate starts.
         let mut sessions = self.sessions.write();
@@ -472,7 +482,10 @@ impl RecorderManager {
         }
         let now = chrono::Utc::now();
         let output_root = PathBuf::from(&settings.output_dir);
-        let parent = output_root.join(username);
+        let date = self.shows.open_date(&output_root, username, now.timestamp())?
+            .unwrap_or_else(|| now.with_timezone(&chrono::Local).date_naive());
+        let day = super::archive::Day::new(username, date).ok_or("Invalid recording room")?;
+        let parent = day.directory(&output_root);
         let (naming, session_dir) = super::naming::PartName::first(&parent, username, now)?;
         let RegisteredPart { timeline, previous_seconds: prior_seconds, recent_segments } =
             self.shows.register(&output_root, username, &session_dir, None)?;
@@ -1658,11 +1671,9 @@ pub fn startup_merge_leftover_segments(
     }
 
     for path in &segment_dirs {
-        let username = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
+        let archive_day = super::archive::Day::from_path(output_dir, path);
+        let username = archive_day.as_ref().map(|day| day.room.as_str()).or_else(||
+            path.parent()?.file_name()?.to_str()).unwrap_or("unknown");
         recorder.waiting_merge_dirs.write().insert(path.clone());
         emitter.emit(
             "recording-merge-waiting",
@@ -1883,7 +1894,7 @@ fn collect_unprocessed_videos(
         if path.is_dir() {
             if highlights::is_highlight_directory(&path) { continue; }
             collect_unprocessed_videos(&path, merge_format, pp_results, result);
-        } else if path.is_file() {
+        } else if path.is_file() && !super::archive::is_daily_export(&path) {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             if ext == merge_format {
                 let path_str = path.to_string_lossy().to_string();

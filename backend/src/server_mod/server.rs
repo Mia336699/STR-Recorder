@@ -853,6 +853,7 @@ pub async fn run_server(port: u16) {
     crate::locale::manager::init_locale_dirs();
 
     let recorder = RecorderManager::new(Arc::clone(&app_state));
+    recorder.begin_archive_migration();
     let (tx, _) = broadcast::channel::<Event>(4096);
     let emitter: Arc<dyn crate::core::emitter::Emitter> = Arc::new(BroadcastEmitter(tx.clone()));
     let monitor = StatusMonitor::new(Arc::clone(&app_state), Arc::clone(&recorder));
@@ -893,6 +894,7 @@ pub async fn run_server(port: u16) {
             // Scan and write missing meta files
             crate::recording::meta::startup_ensure_meta_files(&output_dir, &merge_format);
             recorder_clone.migrate_highlight_exports(&emitter_clone);
+            recorder_clone.refresh_archive_days(&emitter_clone);
             recorder_clone.refresh_highlights(&emitter_clone);
         });
     }

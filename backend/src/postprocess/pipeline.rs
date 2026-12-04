@@ -269,8 +269,10 @@ pub fn run_pipeline(
         // 若模块请求删除其输入文件，由主程序执行删除（同时清理对应的 meta 文件）
         // If the module requested deletion of its input file, the host performs the deletion
         // (also cleaning up the corresponding meta file)
+        let preserve_input = current_input == video_path
+            || crate::recording::highlights::source_protected(&current_input);
         if result.success && result.output.is_none()
-            && (result.delete_input && crate::recording::highlights::source_protected(&current_input)
+            && (result.delete_input && preserve_input
                 || node.module_id == "filter_short" && !result.delete_input)
         {
             result.message = if result.delete_input {
@@ -282,7 +284,7 @@ pub fn run_pipeline(
             result.output = Some(current_input.clone());
         }
 
-        if result.delete_input && !crate::recording::highlights::source_protected(&current_input) {
+        if result.delete_input && !preserve_input {
             if let Err(e) = std::fs::remove_file(&current_input) {
                 tracing::warn!("DELETE_INPUT: failed to remove {:?}: {}", current_input, e);
             } else {

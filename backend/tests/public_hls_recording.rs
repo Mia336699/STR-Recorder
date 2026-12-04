@@ -92,6 +92,58 @@ async fn records_both_platforms_and_merges_video_with_audio() {
     state.add_streamer_with_auto_record("alice", Some(true)).unwrap();
     let recorder = RecorderManager::new(state.clone());
     let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+    let legacy_room = root.join("recordings/alice");
+    std::fs::create_dir_all(&legacy_room).unwrap();
+    let old = legacy_room.join("alice_20200102_030405.mp4");
+    let bytes = std::fs::read(media.join("playlist105.ts")).unwrap();
+    std::fs::write(&old, &bytes).unwrap();
+    let stamp = "2020-01-02T12:00:00Z";
+    use chrono::DateTime;
+    let day = DateTime::parse_from_rfc3339(stamp).unwrap().with_timezone(&chrono::Local).date_naive();
+    let destination = legacy_room.join(day.to_string()).join(old.file_name().unwrap());
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"keep existing").unwrap();
+    let migrated = destination.with_file_name("alice_20200102_030405_归档1.mp4");
+    use stripchat_recorder_lib::recording::meta;
+    meta::ensure_meta(&old, stamp);
+    meta::set_status(&old, "finish");
+    let preview = old.with_extension("png");
+    std::fs::write(&preview, b"preview").unwrap();
+    let mut original_meta = meta::read_meta(&old).unwrap();
+    original_meta.module_outputs = Some([("thumbnail".into(), preview.to_string_lossy().into_owned())].into());
+    meta::write_meta(&old, &original_meta);
+    let job_root = root.join("recordings/.str-highlights");
+    std::fs::create_dir_all(&job_root).unwrap();
+    let job_path = job_root.join("old-job.json");
+    std::fs::write(&job_path, serde_json::to_vec(&serde_json::json!({
+        "id": "old-job", "sources": [old], "phase": "cleanup", "output": null,
+        "progress": 100, "detail": null, "cleanup": {"next": 0}
+    })).unwrap()).unwrap();
+    state.data.write().pp_results.push(old.to_string_lossy().into_owned());
+    recorder.migrate_highlight_exports(&emitter);
+    recorder.migrate_highlight_exports(&emitter);
+    assert_eq!(std::fs::read(&migrated).unwrap(), bytes);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"keep existing");
+    assert!(!old.exists());
+    let migrated_preview = migrated.with_extension("png");
+    assert_eq!(std::fs::read(&migrated_preview).unwrap(), b"preview");
+    assert_eq!(meta::read_meta(&migrated).unwrap().module_outputs.unwrap()["thumbnail"], migrated_preview.canonicalize().unwrap().to_string_lossy());
+    assert!(state.data.read().pp_results.contains(&migrated.canonicalize().unwrap().to_string_lossy().into_owned()));
+    let legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(job_path).unwrap()).unwrap();
+    assert_eq!(legacy["sources"][0], migrated.canonicalize().unwrap().to_string_lossy().as_ref());
+    // Resume a migration interrupted after linking the destination but before the source unlink.
+    let legacy_room = legacy_room.canonicalize().unwrap();
+    let pending_source = legacy_room.join("alice_20200102_130000.mp4");
+    let pending_target = legacy_room.join(day.to_string()).join(pending_source.file_name().unwrap());
+    std::fs::write(&pending_source, &bytes).unwrap();
+    std::fs::hard_link(&pending_source, &pending_target).unwrap();
+    let journal = legacy_room.parent().unwrap().join(".str-archive-moves/interrupted.json");
+    std::fs::write(&journal, serde_json::to_vec(&serde_json::json!({
+        "old": pending_source, "new": pending_target, "files": [[pending_source, pending_target]]
+    })).unwrap()).unwrap();
+    recorder.migrate_highlight_exports(&emitter);
+    assert!(!journal.exists() && !pending_source.exists());
+    assert_eq!(std::fs::read(&pending_target).unwrap(), bytes);
     let url = format!("http://{address}/playlist.m3u8");
     state.data.write().settings.auto_record = false;
     assert!(recorder.start_automatic("alice", &url, None, emitter.clone()).await.is_err());

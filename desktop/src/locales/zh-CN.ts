@@ -1,7 +1,7 @@
 import { zhUI } from "./ui";
 export default {
  clips: {"mode": "录完后生成精选", "switching": "正在保存设置…", "stopping": "正在停止录制…"},
- highlights: {"generate": "生成精选", "regenerate": "重新生成精选", "retry": "重试精选", "mergeFailed": "合并失败，分片已保留", "retryMerge": "重试合并", "filterProtected": "受保护的原录像和仅预览的短片会保留，并继续执行后续模块。", "cleanup": "清理已验证的原录像", "runningCount": "精选视频 · 生成中 {count}", "queuedCount": "排队 {count}", "auto": "自动生成精选", "autoHint": "每录满一小时更新精选。离线满 30 分钟后结束本场，最终精选保存到直播间的「精选/生成日期」。通过完整音视频校验后，将永久删除本场原录像。未命中或生成失败时保留原片。","title": "精选视频", "play": "播放精选", "waiting": "精选排队中", "analysis": "正在分析", "export": "正在导出", "empty": "未发现命中", "failed": "精选失败，可重试", "done": "精选已完成"},
+ highlights: {"archiveSkipped": "有 {count} 个归档项目仍在原位置，详情见录制目录 .str-archive-moves/report.txt。", "generate": "生成精选", "regenerate": "重新生成精选", "retry": "重试精选", "mergeFailed": "合并失败，分片已保留", "retryMerge": "重试合并", "filterProtected": "受保护的原录像和仅预览的短片会保留，并继续执行后续模块。", "cleanup": "清理已验证的原录像", "runningCount": "精选视频 · 生成中 {count}", "queuedCount": "排队 {count}", "auto": "自动生成精选", "autoHint": "按开播日期更新每天的精选，原录像始终保留。", "playDay": "播放当日精选","title": "精选视频", "play": "播放精选", "waiting": "精选排队中", "analysis": "正在分析", "export": "正在导出", "empty": "未发现命中", "failed": "精选失败，可重试", "done": "精选已完成"},
  ui: zhUI,
     livePreview: {
         volume: "音量",

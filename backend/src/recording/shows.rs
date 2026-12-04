@@ -220,6 +220,13 @@ impl Shows {
         })
     }
 
+    pub fn open_date(&self, output: &Path, room: &str, now: i64) -> Result<Option<chrono::NaiveDate>> {
+        Ok(self.list(output, room)?.last().filter(|show| !show.sealed
+            && show.offline_since.is_none_or(|since| now - since < GRACE_SECS))
+            .and_then(|show| super::archive::session_time(&show.id))
+            .and_then(super::archive::local_date))
+    }
+
     pub fn list(&self, output: &Path, room: &str) -> Result<Vec<Show>> {
         self.update(output, room, |shows| (shows.clone(), false))
     }
@@ -238,6 +245,7 @@ fn part_timeline(dir: &Path) -> Option<Timeline> {
 }
 
 impl Show {
+    #[cfg(test)]
     pub fn all_parts_ready(&self, sources: &[PathBuf]) -> bool {
         self.sealed && sources.len() == self.parts.len() && !sources.is_empty()
             && self.parts.iter().zip(sources).enumerate().all(|(index, (dir, path))| {
@@ -295,6 +303,21 @@ impl Show {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_a_cross_midnight_show_uses_the_original_date() {
+        let root = std::env::temp_dir().join(format!("str-open-date-{}", rand::random::<u64>()));
+        let room = "alice";
+        let path = Shows::file(&root, room);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let stamp = "2026-10-17T12:00:00Z";
+        let show = Show { id: format!("{stamp}-fixture"), offline_since: None, offline_checkpoint: None,
+            sealed: false, dated_highlights: true, parts: Vec::new() };
+        atomic_json(&path, &vec![show]).unwrap();
+        let next_day = chrono::DateTime::parse_from_rfc3339(stamp).unwrap().timestamp() + 86_400;
+        assert_eq!(Shows::default().open_date(&root, room, next_day).unwrap(), super::super::archive::local_date(stamp));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn upgraded_open_show_remains_exempt_until_next_show() {

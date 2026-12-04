@@ -262,6 +262,7 @@ async fn setup_app(app_handle: tauri::AppHandle) {
 
     // 创建录制管理器 / Create recorder manager
     let recorder = RecorderManager::new(Arc::clone(&app_state));
+    recorder.begin_archive_migration();
 
     // A preview/cache/listener failure must never prevent recordings from starting.
     let previews = match app_handle.path().app_cache_dir() {
@@ -406,6 +407,7 @@ async fn setup_app(app_handle: tauri::AppHandle) {
                 &recorder_blocking,
             );
             recorder_blocking.migrate_highlight_exports(&emitter_blocking);
+            recorder_blocking.refresh_archive_days(&emitter_blocking);
             recorder_blocking.refresh_highlights(&emitter_blocking);
             startup_done.store(true, Ordering::SeqCst);
         });

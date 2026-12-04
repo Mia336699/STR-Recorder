@@ -16,14 +16,8 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
-const LABELS: [&str; 6] = [
-    "oral",
-    "intercourse",
-    "masturbation",
-    "breast",
-    "vulva",
-    "male_genitals",
-];
+const LABELS: [&str; 2] = ["breasts", "genitals"];
+const SCAN_PROFILE: &str = "nevermore-2.0-big-640-body-0.15-v1";
 const WORK_DIRECTORY: &str = ".str-highlights";
 const EXPORT_DIRECTORY: &str = "精选";
 
@@ -31,7 +25,7 @@ pub(crate) fn is_highlight_directory(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == WORK_DIRECTORY || name == EXPORT_DIRECTORY)
 }
 
-const FRAME_SIZE: usize = 448 * 448 * 3;
+const FRAME_SIZE: usize = 640 * 640 * 3;
 const BATCH: usize = 4;
 
 #[derive(Default)]
@@ -79,7 +73,7 @@ impl Service {
         let line = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
             .await
             .map_err(|_| AppError::from("Detector startup timed out"))??
-            .ok_or("NudeNet / JoyTag startup failed. Check the installed models.")?;
+            .ok_or("Nevermore Big 启动失败，请运行检测模型安装脚本。")?;
         #[derive(Deserialize)]
         struct Ready {
             port: u16,
@@ -175,53 +169,6 @@ pub fn source_protected(path: &Path) -> bool {
     sidecar(path, "preserve").is_file()
 }
 
-// Identity is captured before analysis and compared again immediately before unlinking.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct FileIdentity {
-    bytes: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-}
-
-impl FileIdentity {
-    fn read(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() || path.canonicalize()? != path {
-            return Err("文件已移动或被替换。".into());
-        }
-        Ok(Self {
-            bytes: meta.len(), modified: meta.modified()?,
-            #[cfg(unix)] device: meta.dev(),
-            #[cfg(unix)] inode: meta.ino(),
-        })
-    }
-}
-
-fn file_digest(path: &Path) -> Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    let mut file = fs::File::open(path)?;
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = std::io::Read::read(&mut file, &mut buffer)?;
-        if n == 0 { break; }
-        hash.update(&buffer[..n]);
-    }
-    Ok(hash.finalize().into())
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Cleanup {
-    export: FileIdentity,
-    export_digest: [u8; 32],
-    originals: Vec<FileIdentity>,
-    next: usize,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -243,7 +190,9 @@ pub struct Job {
     #[serde(default)]
     final_export: bool,
     #[serde(default)]
-    cleanup: Option<Cleanup>,
+    pub day: Option<super::archive::Day>,
+    #[serde(default)]
+    pub previous_highlights: Vec<PathBuf>,
 }
 
 pub(super) struct Highlights {
@@ -270,7 +219,8 @@ pub fn validate_sources(output: &Path, paths: Vec<PathBuf>) -> Result<Vec<PathBu
     let mut sources = Vec::new();
     for path in paths {
         let path = crate::commands::recording_cmd::completed_recording_path(&root, &path)?;
-        if path.ancestors().take_while(|p| *p != root).any(is_highlight_directory) {
+        if super::archive::is_daily_export(&path)
+            || path.ancestors().take_while(|p| *p != root).any(is_highlight_directory) {
             return Err("请选择原录像".into());
         }
         if !sources.contains(&path) {
@@ -335,6 +285,7 @@ impl Highlights {
         Ok(directory)
     }
 
+    #[cfg(test)]
     pub(super) fn migrate_legacy_exports(&self, output: &Path, emitter: &Arc<dyn Emitter>) {
         // Startup migration and job admission share this lock.
         let active = self.active.lock();
@@ -405,7 +356,7 @@ impl Highlights {
                 if let Some(active) = live.get(&job.id) {
                     return Some(active.clone());
                 }
-                if matches!(job.phase.as_str(), "waiting" | "analysis" | "export") {
+                if matches!(job.phase.as_str(), "waiting" | "analysis" | "export" | "cleanup") {
                     job.phase = "failed".into();
                     job.detail = Some("任务已中断，可重新生成。".into());
                 }
@@ -441,10 +392,106 @@ impl Highlights {
             covered_seconds: 0.0,
             covered_parts: 0,
             attempt_at: 0,
-            automatic: false, final_export: false, cleanup: None,
+            automatic: false, final_export: false, day: None, previous_highlights: vec![],
         }
     }
 
+    pub(super) fn legacy_days(&self, output: &Path) -> std::collections::HashSet<super::archive::Day> {
+        let Ok(root) = output.canonicalize() else { return Default::default() };
+        self.list(&root).into_iter().filter(|job| job.day.is_none() && job.output.is_some())
+            .filter_map(|job| Self::legacy_day(&root, &job)).collect()
+    }
+
+    fn legacy_day(root: &Path, job: &Job) -> Option<super::archive::Day> {
+        super::archive::known_day(root, job.sources.first()?, job.session_id.as_deref())
+    }
+
+    pub(super) fn enqueue_day(
+        &self, output: &Path, day: &super::archive::Day, force: bool, emitter: &Arc<dyn Emitter>,
+    ) -> Result<Option<Job>> {
+        use super::archive;
+        let root = output.canonicalize()?;
+        let directory = day.directory(&root);
+        let mut originals: Vec<_> = archive::entries(&directory)
+            .filter(|path| archive::is_video(path) && !archive::is_daily_export(path))
+            .filter_map(|path| crate::commands::recording_cmd::completed_recording_path(&root, &path).ok())
+            .collect();
+        let mut fallback = HashMap::<String, Job>::new();
+        for job in self.list(&root) {
+            if job.day.is_some() || Self::legacy_day(&root, &job).as_ref() != Some(day)
+                || !job.sources.iter().any(|source| !source.is_file()) {
+                continue;
+            }
+            let Some(export) = job.output.as_ref() else { continue };
+            if export.symlink_metadata().is_err() || export.canonicalize().ok().as_ref() != Some(export)
+                || !export.starts_with(&root) || archive::is_daily_export(export) {
+                continue;
+            }
+            let key = job.session_id.clone().or_else(|| job.sources.first()
+                .and_then(|source| source.file_stem()?.to_str()?.rsplit_once("_part").map(|(stem, _)| stem.to_owned())))
+                .unwrap_or_else(|| job.id.clone());
+            if fallback.get(&key).is_none_or(|previous| (job.sources.len(), job.attempt_at, &job.id)
+                > (previous.sources.len(), previous.attempt_at, &previous.id)) {
+                fallback.insert(key, job);
+            }
+        }
+        let mut inputs = Vec::new();
+        let mut previous_highlights = Vec::new();
+        for job in fallback.into_values() {
+            originals.retain(|path| !job.sources.contains(path)
+                && !Timeline::from_video(path).is_some_and(|timeline| Some(&timeline.session) == job.session_id.as_ref()));
+            let export = job.output.unwrap();
+            let time = job.session_id.as_deref().and_then(archive::session_time).map(str::to_owned)
+                .or_else(|| crate::recording::meta::read_meta(&export).map(|meta| meta.started_at))
+                .unwrap_or_default();
+            inputs.push((time, 0, export.clone()));
+            previous_highlights.push(export);
+        }
+        for path in originals {
+            let meta = crate::recording::meta::read_meta(&path);
+            let timeline = Timeline::from_video(&path);
+            let time = timeline.as_ref().and_then(|t| archive::session_time(&t.session)).map(str::to_owned)
+                .or_else(|| meta.as_ref().and_then(|m| m.group_started_at.clone()))
+                .or_else(|| meta.as_ref().map(|m| m.started_at.clone())).unwrap_or_default();
+            let part = timeline.as_ref().map(|t| t.part)
+                .or_else(|| meta.as_ref().and_then(|m| m.part_index.map(u64::from))).unwrap_or(0);
+            inputs.push((time, part, path));
+        }
+        inputs.sort_by(|a, b| {
+            let time = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok().map(|date| date.timestamp_millis());
+            time(&a.0).cmp(&time(&b.0)).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        });
+        let sources: Vec<_> = inputs.into_iter().map(|(_, _, path)| path).collect();
+        if sources.is_empty() { return Ok(None); }
+        previous_highlights.sort();
+        let digest = Sha256::digest(format!("day:{}/{}", day.room, day.date).as_bytes());
+        let id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut live = self.active.lock();
+        if live.contains_key(&id) { return Ok(None); }
+        let previous = fs::read(Self::manifest(&root, &id)).ok()
+            .and_then(|bytes| serde_json::from_slice::<Job>(&bytes).ok());
+        let now = chrono::Utc::now().timestamp();
+        if !force && previous.as_ref().is_some_and(|job|
+            job.sources == sources && job.previous_highlights == previous_highlights &&
+            (job.phase == "empty" || job.phase == "done" && job.output.as_ref().is_some_and(|p| p.is_file())
+                || job.phase == "failed" && now - job.attempt_at < 300)) {
+            return Ok(None);
+        }
+        for source in sources.iter().filter(|path| !previous_highlights.contains(path)) {
+            protect_source(source)?;
+        }
+        let mut job = Self::make_job(sources);
+        job.id = id;
+        job.day = Some(day.clone());
+        job.attempt_at = now;
+        job.previous_highlights = previous_highlights;
+        job.output = previous.and_then(|job| job.output);
+        self.write(&root, &job, emitter)?;
+        live.insert(job.id.clone(), job.clone());
+        Ok(Some(job))
+    }
+
+    #[cfg(test)]
     pub fn enqueue_show(
         &self,
         output: &Path,
@@ -469,7 +516,7 @@ impl Highlights {
             job.session_id = Some(show.id.clone());
             job
         });
-        if job.cleanup.is_some() || sources.is_empty() || live.values().any(|other| other.sources.iter().any(|path| sources.contains(path))) { return Ok(None); }
+        if sources.is_empty() || live.values().any(|other| other.sources.iter().any(|path| sources.contains(path))) { return Ok(None); }
         let final_export = automatic_checkpoint.is_some() && show.dated_highlights && show.all_parts_ready(&sources);
         if final_export && job.final_export && matches!(job.phase.as_str(), "done" | "empty") {
             return Ok(None);
@@ -550,7 +597,6 @@ impl Highlights {
         output: &Path,
         mut job: Job,
         seconds: Option<f64>,
-        cleanup_enabled: impl Fn() -> bool,
         emitter: &Arc<dyn Emitter>,
     ) {
         let _permit = self
@@ -559,36 +605,13 @@ impl Highlights {
             .await
             .expect("highlight worker pool remains open");
         let work = Self::work_root(output).join(&job.id);
-        let previous_export = job.output.as_ref().and_then(|p| FileIdentity::read(p).ok().map(|id| (p.clone(), id)));
         let result = async {
             if work.exists() {
                 fs::remove_dir_all(&work)?;
             }
             fs::create_dir_all(&work)?;
-            let identities = if job.final_export {
-                Some(job.sources.iter().map(|path| FileIdentity::read(path)).collect::<Result<Vec<_>>>()?)
-            } else { None };
-            let exported = self.process(output, &work, &mut job, emitter).await?;
-            if let (Some(path), Some(originals)) = (&exported, identities) && cleanup_enabled() {
-                crate::commands::recording_cmd::completed_recording_path(output, path)?;
-                fs::File::open(path)?.sync_all()?;
-                let meta = super::meta::meta_path_for(path).ok_or("缺少精选元数据")?;
-                fs::File::open(meta)?.sync_all()?;
-                #[cfg(unix)]
-                for directory in path.ancestors().skip(1).take(3) {
-                    fs::File::open(directory)?.sync_all()?;
-                }
-                job.cleanup = Some(Cleanup {
-                    export: FileIdentity::read(path)?, export_digest: file_digest(path)?, originals, next: 0,
-                });
-                job.output = Some(path.clone());
-                job.phase = "cleanup".into();
-                self.commit_cleanup(output, &job, emitter)?;
-                self.clean_originals(output, &mut job, emitter, false)?;
-            }
-            Ok::<_, AppError>(exported)
-        }
-        .await;
+            self.process(output, &work, &mut job, emitter).await
+        }.await;
         if result.is_ok()
             && let Some(seconds) = seconds
         {
@@ -603,15 +626,6 @@ impl Highlights {
             Ok(Some(path)) => {
                 job.output = Some(path);
                 self.update(output, &mut job, "done", 100, emitter);
-                // A cross-midnight update can move the same automatic highlight to a new day.
-                if job.automatic && let Some((old, identity)) = previous_export
-                    && let Some(new) = &job.output
-                    && new != &old && new.parent().and_then(Path::parent) == old.parent().and_then(Path::parent)
-                    && new.file_name() == old.file_name() && FileIdentity::read(&old).ok() == Some(identity)
-                    && self.commit_cleanup(output, &job, emitter).is_ok()
-                    && fs::remove_file(&old).is_ok() {
-                    super::meta::delete_meta(&old);
-                }
             }
             Err(error) => {
                 job.detail = Some(error.to_string());
@@ -621,84 +635,6 @@ impl Highlights {
         }
         let _ = fs::remove_dir_all(work);
         self.active.lock().remove(&job.id);
-    }
-
-    fn commit_cleanup(&self, root: &Path, job: &Job, emitter: &Arc<dyn Emitter>) -> Result<()> {
-        self.write(root, job, emitter)?;
-        let manifest = Self::manifest(root, &job.id);
-        fs::File::open(&manifest)?.sync_all()?;
-        #[cfg(unix)]
-        fs::File::open(manifest.parent().unwrap())?.sync_all()?;
-        Ok(())
-    }
-
-    fn clean_originals(&self, root: &Path, job: &mut Job, emitter: &Arc<dyn Emitter>, recovering: bool) -> Result<()> {
-        let path = job.output.as_ref().ok_or("缺少最终精选")?;
-        let directory = Self::export_directory(root, &job.sources)?;
-        if !job.automatic || !job.final_export
-            || path.parent().and_then(Path::parent) != Some(directory.as_path())
-            || job.session_id.is_none() { return Err("精选清理记录无效".into()); }
-        let journal = job.cleanup.clone().ok_or("缺少清理记录")?;
-        if journal.originals.len() != job.sources.len() { return Err("原片清单不完整".into()); }
-        if recovering && file_digest(path)? != journal.export_digest {
-            return Err("最终精选内容已变更，已暂停清理".into());
-        }
-        // Check the whole remaining set before the first unlink, then recheck each file.
-        for (source, expected) in job.sources.iter().zip(&journal.originals).skip(journal.next) {
-            match source.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-                Ok(_) if FileIdentity::read(source)? != *expected => return Err("原录像已变更，已暂停清理".into()),
-                Ok(_) => (),
-            }
-        }
-        for index in journal.next..job.sources.len() {
-            if FileIdentity::read(path)? != journal.export {
-                return Err("最终精选已变更，已暂停清理".into());
-            }
-            let source = &job.sources[index];
-            match source.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-                Ok(_) => {
-                    if FileIdentity::read(source)? != journal.originals[index]
-                        || !Timeline::from_video(source).is_some_and(|t|
-                            Some(&t.session) == job.session_id.as_ref() && t.part == index as u64 + 1)
-                    {
-                        return Err("原录像已变更，已暂停清理".into());
-                    }
-                    fs::remove_file(source)?;
-                }
-            }
-            super::meta::delete_meta(source);
-            for suffix in ["timeline", "preserve"] {
-                let _ = fs::remove_file(sidecar(source, suffix));
-            }
-            job.cleanup.as_mut().unwrap().next = index + 1;
-            self.commit_cleanup(root, job, emitter)?;
-        }
-        job.cleanup = None;
-        Ok(())
-    }
-
-    pub fn resume_cleanup(&self, root: &Path, emitter: &Arc<dyn Emitter>) {
-        for mut job in self.list(root) {
-            if job.cleanup.is_none() || job.id.len() != 64 || !job.id.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-            let mut active = self.active.lock();
-            if active.contains_key(&job.id) { continue; }
-            // Reload while holding admission: another worker may have finished since list().
-            let Ok(bytes) = fs::read(Self::manifest(root, &job.id)) else { continue };
-            let Ok(fresh) = serde_json::from_slice::<Job>(&bytes) else { continue };
-            if fresh.id != job.id || fresh.cleanup.is_none() { continue; }
-            job = fresh;
-            active.insert(job.id.clone(), job.clone());
-            drop(active);
-            match self.clean_originals(root, &mut job, emitter, true) {
-                Ok(()) => { job.detail = None; self.update(root, &mut job, "done", 100, emitter); }
-                Err(e) => { job.detail = Some(e.to_string()); self.update(root, &mut job, "failed", 100, emitter); }
-            }
-            self.active.lock().remove(&job.id);
-        }
     }
 
     async fn process(
@@ -725,7 +661,11 @@ impl Highlights {
         let mut percent = 0;
         for index in 0..media.len() {
             let item = &media[index];
-            if index > 0 && !item.follows(&media[index - 1]) {
+            if index > 0
+                && (job.previous_highlights.contains(&item.path)
+                    || job.previous_highlights.contains(&media[index - 1].path)
+                    || !item.follows(&media[index - 1]))
+            {
                 gate.boundary(offset);
             }
             let mut boundaries = item
@@ -741,7 +681,7 @@ impl Highlights {
                 }
                 gate.sample(offset + seconds, hit);
             };
-            let cached = job.session_id.as_ref().and_then(|_| {
+            let cached = (job.session_id.is_some() || job.day.is_some()).then_some(()).and_then(|_| {
                 let file = Self::work_root(output).join(format!("{}-scan-{index}.cache", job.id));
                 ScanCache::read(&file, &item.path)
                     .ok()
@@ -772,7 +712,7 @@ impl Highlights {
                     },
                 )
                 .await?;
-                if job.session_id.is_some() {
+                if job.session_id.is_some() || job.day.is_some() {
                     let file =
                         Self::work_root(output).join(format!("{}-scan-{index}.cache", job.id));
                     ScanCache::write(&file, &item.path, frames)?;
@@ -841,6 +781,24 @@ impl Highlights {
     }
 
     fn publish_export(output: &Path, job: &Job, temporary: &Path) -> Result<Option<PathBuf>> {
+        if let Some(day) = &job.day {
+            let root = output.canonicalize()?;
+            let dest = day.export(&root);
+            let directory = day.directory(&root);
+            fs::create_dir_all(&directory)?;
+            if directory.canonicalize()? != directory { return Err("日期目录已变更".into()); }
+            if dest.symlink_metadata().is_ok() {
+                let recorded = job.output.as_ref() == Some(&dest);
+                if !recorded || !dest.symlink_metadata()?.is_file() {
+                    return Err("当天精选文件名已被其他文件占用。".into());
+                }
+                fs::rename(temporary, &dest)?;
+            } else {
+                fs::hard_link(temporary, &dest)?;
+            }
+            mark_export_complete(&dest, &job.sources[0]);
+            return Ok(Some(dest));
+        }
         let stem = job.sources[0]
             .file_stem()
             .unwrap_or_default()
@@ -891,6 +849,7 @@ fn mark_export_complete(path: &Path, source: &Path) {
     crate::recording::meta::set_status(path, "finish");
 }
 
+#[cfg(test)]
 fn checkpoint_due(
     seconds: f64,
     parts: usize,
@@ -905,6 +864,7 @@ fn checkpoint_due(
 
 #[derive(Serialize, Deserialize)]
 struct ScanCache {
+    profile: String,
     source: PathBuf,
     bytes: u64,
     modified: std::time::SystemTime,
@@ -917,6 +877,7 @@ impl ScanCache {
         atomic_json(
             path,
             &Self {
+                profile: SCAN_PROFILE.into(),
                 source: source.to_owned(),
                 bytes: metadata.len(),
                 modified: metadata.modified()?,
@@ -928,7 +889,8 @@ impl ScanCache {
     fn read(path: &Path, source: &Path) -> Result<Vec<u8>> {
         let cache: Self = serde_json::from_slice(&fs::read(path)?)?;
         let metadata = fs::metadata(source)?;
-        if cache.source != source
+        if cache.profile != SCAN_PROFILE
+            || cache.source != source
             || cache.bytes != metadata.len()
             || cache.modified != metadata.modified()?
         {
@@ -1143,7 +1105,7 @@ async fn scan(
     let mut cmd = ffmpeg_command();
     cmd.args(["-xerror", "-i"]).arg(&item.path)
         .args(["-map", "0:v:0", "-an", "-vf",
-            "setpts=PTS-STARTPTS,fps=2:start_time=0,scale=448:448:force_original_aspect_ratio=decrease:flags=bicubic,pad=448:448:(ow-iw)/2:(oh-ih)/2:white",
+            "setpts=PTS-STARTPTS,fps=2:start_time=0,scale=640:640:force_original_aspect_ratio=decrease:flags=bicubic,pad=640:640:(ow-iw)/2:(oh-ih)/2:0x727272",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
         .stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -1360,7 +1322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sealed_highlights_delete_only_verified_originals() {
+    async fn sealed_highlights_keep_originals_even_after_verified_export() {
         let root = std::env::temp_dir().canonicalize().unwrap().join(format!("str-final-{}", rand::random::<u64>()));
         fs::create_dir_all(&root).unwrap();
         let fixture = root.join("fixture.mp4");
@@ -1371,7 +1333,7 @@ mod tests {
         let manager = Highlights::default();
         let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
         let shows = super::super::shows::Shows::default();
-        for room in ["success", "empty", "failure", "disabled"] {
+        for room in ["success", "empty", "failure"] {
             let dir = root.join(room);
             fs::create_dir(&dir).unwrap();
             let mut sources = vec![];
@@ -1390,7 +1352,7 @@ mod tests {
                 let cache = Highlights::work_root(&root).join(format!("{}-scan-{i}.cache", job.id));
                 ScanCache::write(&cache, source, if room == "empty" { b"0000" } else { b"1111" }.to_vec()).unwrap();
             }
-            manager.run(&root, job, Some(3600.), || true, &emitter).await;
+            manager.run(&root, job, Some(3600.), &emitter).await;
             assert!(sources.iter().all(|p| p.exists()));
             shows.observe(&root, room, false, 0).unwrap();
             shows.seal_elapsed(&root, room, 3600).unwrap();
@@ -1401,23 +1363,10 @@ mod tests {
             if room == "failure" {
                 fs::write(&sources[1], b"broken video").unwrap();
             }
-            if room == "success" {
-                // Simulate a checkpoint published before local midnight.
-                let mut job = job;
-                let old = job.output.take().unwrap();
-                let yesterday = old.parent().unwrap().parent().unwrap().join("2000-01-01");
-                fs::create_dir(&yesterday).unwrap();
-                let old_path = yesterday.join(old.file_name().unwrap());
-                fs::rename(old, &old_path).unwrap();
-                job.output = Some(old_path.clone());
-                manager.run(&root, job, Some(3600.), || true, &emitter).await;
-                assert!(!old_path.exists());
-            } else {
-                manager.run(&root, job, Some(3600.), || room != "disabled", &emitter).await;
-            }
+            manager.run(&root, job, Some(3600.), &emitter).await;
             let finished = manager.list(&root).into_iter().find(|j| j.session_id.as_ref() == Some(&show.id)).unwrap();
             assert_eq!(finished.phase, match room { "empty" => "empty", "failure" => "failed", _ => "done" }, "{:?}", finished.detail);
-            assert!(sources.iter().all(|p| p.exists() == (room != "success")));
+            assert!(sources.iter().all(|p| p.exists()));
             if room == "success" {
                 let path = finished.output.unwrap();
                 assert_eq!(path.parent().unwrap(), dir.join("精选").join(chrono::Local::now().format("%Y-%m-%d").to_string()));
@@ -1430,45 +1379,57 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn cleanup_restarts_and_keeps_replacements() {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("str-resume-{}", rand::random::<u64>()));
-        let room = root.join("room");
-        let directory = room.join("精选/2026-12-02");
+    #[tokio::test]
+    async fn daily_export_combines_two_captures_and_a_saved_legacy_highlight() {
+        use super::super::archive::Day;
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("str-day-{}", rand::random::<u64>()));
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 17).unwrap();
+        let day = Day::new("chaturbate~alice", date).unwrap();
+        let directory = day.directory(&root);
         fs::create_dir_all(&directory).unwrap();
-        let export = directory.join("highlight.mp4");
-        fs::write(&export, b"validated export").unwrap();
-        let sources: Vec<_> = ["one.mp4", "two.mp4"].iter().map(|name| room.join(name)).collect();
-        for (i, path) in sources.iter().enumerate() {
-            fs::write(path, b"original").unwrap();
-            Timeline::new("show".into(), i as u64 + 1, false).attach(&path.with_extension(""), "mp4").unwrap();
+        assert_ne!(Day::new("alice", date).unwrap().export(&root), day.export(&root));
+        let one = directory.join("first.mp4");
+        let two = directory.join("second.mp4");
+        let mut synth = ffmpeg();
+        synth.args(["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10", "-f", "lavfi", "-i",
+            "sine=frequency=440", "-t", "2", "-c:v", "libx264", "-c:a", "aac"]).arg(&one);
+        checked(synth, "generate source").await.unwrap();
+        fs::copy(&one, &two).unwrap();
+        let first_stamp = "2026-10-17T04:00:00Z";
+        let second_stamp = "2026-10-17T08:00:00Z";
+        for (source, stamp) in [(&one, first_stamp), (&two, second_stamp)] {
+            crate::recording::meta::ensure_meta(source, stamp);
+            crate::recording::meta::set_status(source, "finish");
         }
-        let mut job = Highlights::make_job(sources.clone());
-        job.output = Some(export.clone());
-        job.session_id = Some("show".into());
-        job.automatic = true;
-        job.final_export = true;
-        job.cleanup = Some(Cleanup { export: FileIdentity::read(&export).unwrap(), export_digest: file_digest(&export).unwrap(),
-            originals: sources.iter().map(|p| FileIdentity::read(p).unwrap()).collect(), next: 0 });
-        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let legacy = Highlights::work_root(&root).join("old.mp4");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::copy(&one, &legacy).unwrap();
+        crate::recording::meta::ensure_meta(&legacy, "2026-10-17T06:00:00Z");
+        crate::recording::meta::set_status(&legacy, "finish");
         let manager = Highlights::default();
-        manager.commit_cleanup(&root, &job, &emitter).unwrap();
-        fs::remove_file(&sources[0]).unwrap(); // Crash between unlink and cursor persistence.
-        let saved = room.join("saved");
-        fs::rename(&sources[1], &saved).unwrap();
-        fs::write(&sources[1], b"replacement").unwrap();
-        manager.resume_cleanup(&root, &emitter);
-        assert_eq!(fs::read(&sources[1]).unwrap(), b"replacement");
-        fs::rename(saved, &sources[1]).unwrap();
-        let moved = room.join("saved-export");
-        fs::rename(&export, &moved).unwrap();
-        fs::write(&export, b"corrupted replacement").unwrap();
-        manager.resume_cleanup(&root, &emitter);
-        assert!(sources[1].exists());
-        fs::rename(moved, &export).unwrap();
-        manager.resume_cleanup(&root, &emitter);
-        assert!(sources.iter().all(|p| !p.exists()));
-        assert_eq!(manager.list(&root)[0].phase, "done");
+        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let mut old = Highlights::make_job(vec![directory.join("missing.mp4")]);
+        old.output = Some(legacy.clone());
+        old.phase = "done".into();
+        manager.write(&root, &old, &emitter).unwrap();
+        let job = manager.enqueue_day(&root, &day, false, &emitter).unwrap().unwrap();
+        assert_eq!(job.sources, vec![one.clone(), legacy.clone(), two.clone()]);
+        assert_eq!(job.previous_highlights, [legacy.clone()]);
+        for (index, source) in [(0, &one), (1, &legacy), (2, &two)] {
+            ScanCache::write(&Highlights::work_root(&root).join(format!("{}-scan-{index}.cache", job.id)),
+                source, b"1100".to_vec()).unwrap();
+        }
+        assert!(manager.enqueue_day(&root, &day, true, &emitter).unwrap().is_none());
+        manager.run(&root, job, None, &emitter).await;
+        let finished = manager.list(&root).into_iter().find(|job| job.day.as_ref() == Some(&day)).unwrap();
+        assert_eq!(finished.phase, "done", "{:?}", finished.detail);
+        let export = finished.output.unwrap();
+        assert_eq!(export, directory.join("01_alice_2026-10-17.mp4"));
+        assert!((Media::read(&export).await.unwrap().duration - 6.0).abs() < 0.35);
+        assert!(manager.enqueue_day(&root, &day, false, &emitter).unwrap().is_none());
+        assert!(one.exists() && two.exists() && legacy.exists());
+        assert!(validate_sources(&root, vec![export]).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1536,7 +1497,7 @@ mod tests {
             let cache = Highlights::work_root(&root).join(format!("{}-scan-{index}.cache", job.id));
             ScanCache::write(&cache, source, frames).unwrap();
         }
-        manager.run(&root, job, Some(30.0), || true, &emitter).await;
+        manager.run(&root, job, Some(30.0), &emitter).await;
         let finished = manager.list(&root).remove(0);
         assert_eq!(finished.phase, "done", "{:?}", finished.detail);
         let export = finished.output.unwrap();

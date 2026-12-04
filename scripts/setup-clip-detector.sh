@@ -8,11 +8,11 @@ if ! test -x "$root/venv/bin/python"; then
   else python3 -m venv "$root/venv"; fi
 fi
 if command -v uv >/dev/null; then
-  uv pip install --python "$root/venv/bin/python" 'nudenet==3.4.2'
+  uv pip install --python "$root/venv/bin/python" 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2'
 else
-  "$root/venv/bin/python" -m pip install 'nudenet==3.4.2'
+  "$root/venv/bin/python" -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2'
 fi
-url='https://huggingface.co/IamTheStormThatIsApproaching/joytag-onnx-Q8_0-quantized/resolve/9829c49ee97c55ad42f23c619a9925a77dabc54c'
+url='https://huggingface.co/kinkyrvn/nevermore/resolve/4073646a040264b7a9dd14d973d90d2aa03fdbee/det_v2_big'
 stage=$(mktemp -d "$root/models/.install-XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 fetch() {
@@ -22,6 +22,5 @@ fetch() {
   (cd "$stage" && printf '%s  %s\n' "$sha" "$file" | shasum -a 256 -c -)
   mv "$stage/$file" "$root/models/$file"
 }
-fetch joytag-Q8_0.onnx 888419d6832b2e39404c6051842e04cacf71cf33f4ce0cb9096874e4f32eec01
-fetch top_tags.txt 32b1963a234af848643b2bbf47d8eff1f1c7889406810c57b980f41b2b9e01d0
-echo 'Local clip models installed.'
+fetch det_v2_big_640.onnx 816a25ac5fb79235dea867fa52e021b79c847b35013205328ee724d5c0262000
+echo 'Nevermore Big installed for local highlights.'
