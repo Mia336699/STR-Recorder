@@ -1,7 +1,7 @@
 import { enUI } from "./ui";
 export default {
  clips: {"mode": "Generate highlights after recording", "switching": "Saving setting…", "stopping": "Stopping recording…"},
- highlights: {"archiveSkipped": "{count} archive items remain in their original location. See .str-archive-moves/report.txt in the recording folder.", "generate": "Generate highlights", "regenerate": "Regenerate highlights", "retry": "Retry highlights", "mergeFailed": "Merge failed. Segments preserved.", "retryMerge": "Retry merge", "filterProtected": "Protected originals and clips in dry-run mode are kept and passed to later modules.", "cleanup": "Cleaning verified originals", "runningCount": "Highlights · {count} running", "queuedCount": "Queued {count}", "auto": "Automatically generate highlights", "autoHint": "Updates one highlights video per room and broadcast start date. Keeps the original recordings.", "playDay": "Play daily highlights","title": "Highlights", "play": "Play highlights", "waiting": "Highlights queued", "analysis": "Analyzing", "export": "Exporting", "empty": "No matches found", "failed": "Highlights failed. Retry available.", "done": "Highlights ready"},
+ highlights: {"retryArchive": "Retry archive", "playRecording": "Play full recording", "archiveSkipped": "{count} archive items remain in their original location. See .str-archive-moves/report.txt in the recording folder.", "generate": "Generate highlights", "regenerate": "Regenerate highlights", "retry": "Retry highlights", "mergeFailed": "Merge failed. Segments preserved.", "retryMerge": "Retry merge", "filterProtected": "Protected originals and clips in dry-run mode are kept and passed to later modules.", "cleanup": "Merging or verifying archive", "runningCount": "Highlights · {count} running", "queuedCount": "Queued {count}", "auto": "Automatically generate highlights", "autoHint": "Archives a full recording and highlights for each broadcast. Moves source parts to Trash after verification.", "playDay": "Play daily highlights","title": "Highlights", "play": "Play highlights", "waiting": "Highlights queued", "analysis": "Analyzing", "export": "Exporting", "empty": "No matches found", "failed": "Highlights failed. Retry available.", "done": "Highlights ready"},
  ui: enUI,
     livePreview: {
         volume: "Volume",
@@ -98,7 +98,7 @@ export default {
 		submitting: "Adding...",
 		done: "Added streamer {name}",
 	},
-	recordings: {
+	recordings: { "mergingTasks": "Merging video", "generatingHighlights": "Generating highlights", "noActiveTasks": "No active tasks", "activeCount": "{count} active tasks",
 		title: "Recordings",
 		subtitle: {
 			total: "{count} file(s)",

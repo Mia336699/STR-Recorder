@@ -47,6 +47,7 @@ export interface RecordingFile {
 	part_index?: number | null;
 	session_id?: string | null;
 	session_part?: number | null;
+	per_show_archive?: boolean;
 	/** 是否正在录制 / Whether currently recording */
 	is_recording: boolean;
 	/** 已录制时长（秒），录制中时实时更新 / Recorded duration (seconds), updated in real-time while recording */

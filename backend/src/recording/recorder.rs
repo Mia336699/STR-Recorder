@@ -196,6 +196,7 @@ impl RecorderManager {
                 emitter.emit("archive-migration", &vec![error.to_string()]);
             }
         }
+        self.highlights.clean_completed_archives(&output);
         self.archive_ready.store(true, Ordering::SeqCst);
     }
 
@@ -234,10 +235,37 @@ impl RecorderManager {
 
     pub fn refresh_highlights(self: &Arc<Self>, emitter: &Arc<dyn Emitter>) {
         let output = PathBuf::from(self.state.get_settings().output_dir);
+        if self.state.get_settings().auto_highlights {
+            for job in self.highlights.recoverable_broadcasts(&output) {
+                if let (Some(archive), Some(session)) = (&job.show_archive, &job.session_id) {
+                    let ready = super::show_archive::transaction(&output, &job.id).join("ready.json").is_file();
+                    if ready || job.sources.iter().all(|path| path.is_file()) {
+                        if let Err(error) = self.queue_broadcast(&output, &archive.room, session,
+                            job.sources.clone(), job.covered_seconds(), true, false, emitter)
+                        {
+                            tracing::warn!("Could not resume show archive for {}: {error}", archive.room);
+                        }
+                    }
+                }
+            }
+        }
         for room in self.state.get_streamers() {
             self.arm_show_deadline(&output, &room.username, emitter);
             self.schedule_show(&output, &room.username, emitter);
         }
+    }
+
+    fn queue_broadcast(
+        self: &Arc<Self>, output: &std::path::Path, room: &str, session: &str, sources: Vec<PathBuf>,
+        seconds: f64, finalized: bool, force: bool, emitter: &Arc<dyn Emitter>,
+    ) -> Result<()> {
+        if self.shutting_down.load(Ordering::SeqCst) { return Err("Application is shutting down".into()); }
+        if let Some(job) = self.highlights.enqueue_broadcast(output, room, session, sources,
+            seconds, finalized, force, emitter)?
+        {
+            self.spawn_highlights(output.to_path_buf(), job, Some((room.into(), seconds)), emitter.clone());
+        }
+        Ok(())
     }
 
     fn schedule_show(self: &Arc<Self>, output: &std::path::Path, room: &str, emitter: &Arc<dyn Emitter>) {
@@ -252,6 +280,23 @@ impl RecorderManager {
         let mut dates = HashSet::new();
         for show in shows {
             let (paths, seconds, ready) = show.available(output, usize::MAX);
+            if show.per_show_archive {
+                let finalizing = show.all_parts_ready(&paths);
+                let previous = self.highlights.broadcast_job(output, &show.id);
+                let checkpoint = previous.as_ref().map_or(0.0, |job| job.covered_seconds());
+                let offline_update = ready && show.offline_checkpoint().is_some()
+                    && previous.as_ref().is_none_or(|job| job.sources != paths);
+                let resuming = previous.as_ref().is_some_and(|job| {
+                    super::show_archive::transaction(output, &job.id).join("ready.json").is_file()
+                });
+                let due = finalizing || !show.sealed && (seconds >= checkpoint + CHECKPOINT || offline_update);
+                if (!paths.is_empty() && due) || resuming {
+                    if let Err(error) = self.queue_broadcast(output, room, &show.id, paths, seconds, finalizing || resuming, false, emitter) {
+                        tracing::warn!("Could not queue show archive for {room}: {error}");
+                    }
+                }
+                continue;
+            }
             if paths.is_empty() || !(seconds >= CHECKPOINT || ready && show.offline_checkpoint().is_some()) {
                 continue;
             }
@@ -281,6 +326,23 @@ impl RecorderManager {
         let root = output.canonicalize()?;
         let source = &sources[0];
         let timeline = Timeline::from_video(source);
+        if let Some(timeline) = timeline.as_ref().filter(|t| t.per_show_archive) {
+            let previous = self.highlights.broadcast_job(&root, &timeline.session);
+            if let Some(archive) = previous.as_ref().and_then(|job| job.show_archive.as_ref()) {
+                if previous.as_ref().is_some_and(|job| job.recording_output.as_ref() == Some(source))
+                    || archive.room_exports().is_ok_and(|paths| &paths.recording == source)
+                {
+                    return self.queue_broadcast(&root, &archive.room, &timeline.session, sources, 0.0, true, true, &emitter);
+                }
+            }
+            let day = super::archive::Day::from_path(&root, source).ok_or("直播录像日期缺失")?;
+            let show = self.shows.list(&root, &day.room)?.into_iter().find(|show| show.id == timeline.session)
+                .ok_or("未找到直播场次")?;
+            let (parts, seconds, _) = show.available(&root, usize::MAX);
+            let finalizing = show.all_parts_ready(&parts);
+            if parts.is_empty() { return Err("没有已完成的原分卷".into()); }
+            return self.queue_broadcast(&root, &day.room, &timeline.session, parts, seconds, finalizing, true, &emitter);
+        }
         if let Some(day) = super::archive::known_day(&root, source, timeline.as_ref().map(|t| t.session.as_str()))
             && super::archive::Day::from_path(&root, source).is_some()
         {
@@ -352,7 +414,7 @@ impl RecorderManager {
         tokio::spawn(async move {
             let _guard = RecordingTaskGuard(manager.clone());
             let seconds = broadcast.as_ref().map(|(_, seconds)| *seconds);
-            manager.highlights.run(&output, job, seconds, &emitter).await;
+            manager.highlights.run_with_state(&output, job, seconds, &emitter, Some(&manager.state)).await;
             if let Some((room, _)) = broadcast {
                 manager.schedule_show(&output, &room, &emitter);
             }

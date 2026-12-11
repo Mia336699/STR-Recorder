@@ -9,3 +9,5 @@ pub mod highlights;
 mod shows;
 
 pub(crate) mod archive;
+
+pub(crate) mod show_archive;

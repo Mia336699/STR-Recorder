@@ -4158,7 +4158,7 @@ dependencies = [
 
 [[package]]
 name = "stripchat-recorder"
-version = "0.3.26"
+version = "0.3.30"
 dependencies = [
  "async-stream",
  "axum",
@@ -4169,6 +4169,8 @@ dependencies = [
  "libc",
  "mime_guess",
  "notify",
+ "objc2",
+ "objc2-foundation",
  "parking_lot",
  "rand",
  "regex",
@@ -4186,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "stripchat-recorder-desktop"
-version = "0.3.26"
+version = "0.3.30"
 dependencies = [
  "axum",
  "base64 0.22.1",

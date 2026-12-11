@@ -21,6 +21,8 @@ pub struct Show {
     pub sealed: bool,
     #[serde(default)]
     pub dated_highlights: bool,
+    #[serde(default)]
+    pub per_show_archive: bool,
     parts: Vec<PathBuf>,
 }
 
@@ -165,6 +167,7 @@ impl Shows {
                         offline_checkpoint: None,
                         sealed: false,
                         dated_highlights: true,
+                        per_show_archive: true,
                         parts: vec![],
                     });
                 }
@@ -183,11 +186,12 @@ impl Shows {
                     );
                 }
             }
-            let timeline = Timeline::new(
+            let mut timeline = Timeline::new(
                 show.id.clone(),
                 show.parts.len() as u64 + 1,
                 previous.is_none() && !show.parts.is_empty(),
             );
+            timeline.per_show_archive = show.per_show_archive;
             show.parts.push(dir.to_path_buf());
             // A rotation already in progress when offline was observed belongs
             // to the capture being stopped. A fresh capture clears offline_since.
@@ -245,7 +249,6 @@ fn part_timeline(dir: &Path) -> Option<Timeline> {
 }
 
 impl Show {
-    #[cfg(test)]
     pub fn all_parts_ready(&self, sources: &[PathBuf]) -> bool {
         self.sealed && sources.len() == self.parts.len() && !sources.is_empty()
             && self.parts.iter().zip(sources).enumerate().all(|(index, (dir, path))| {
@@ -312,7 +315,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let stamp = "2026-10-17T12:00:00Z";
         let show = Show { id: format!("{stamp}-fixture"), offline_since: None, offline_checkpoint: None,
-            sealed: false, dated_highlights: true, parts: Vec::new() };
+            sealed: false, dated_highlights: true, per_show_archive: false, parts: Vec::new() };
         atomic_json(&path, &vec![show]).unwrap();
         let next_day = chrono::DateTime::parse_from_rfc3339(stamp).unwrap().timestamp() + 86_400;
         assert_eq!(Shows::default().open_date(&root, room, next_day).unwrap(), super::super::archive::local_date(stamp));
@@ -333,6 +336,7 @@ mod tests {
         book.register(&root, "room", &root.join("second"), None).unwrap();
         let shows = book.list(&root, "room").unwrap();
         assert!(shows[0].sealed && !shows[0].dated_highlights && shows[1].dated_highlights);
+        assert!(!shows[0].per_show_archive && shows[1].per_show_archive);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -17,7 +17,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 
 const LABELS: [&str; 2] = ["breasts", "genitals"];
-const SCAN_PROFILE: &str = "nevermore-2.0-big-640-body-0.15-v1";
+const SCAN_PROFILE: &str = "nevermore-2.0-big-640-body-0.15-overlay-v2";
 const WORK_DIRECTORY: &str = ".str-highlights";
 const EXPORT_DIRECTORY: &str = "精选";
 
@@ -27,14 +27,25 @@ pub(crate) fn is_highlight_directory(path: &Path) -> bool {
 
 const FRAME_SIZE: usize = 640 * 640 * 3;
 const BATCH: usize = 4;
+const PROFILE_FRAMES: usize = 12;
+const PROFILE_MIN_SECONDS: f64 = 30.0;
+const MODEL_SCALE: &str = "scale=640:640:force_original_aspect_ratio=decrease:flags=bicubic,pad=640:640:(ow-iw)/2:(oh-ih)/2:0x727272";
 
 #[derive(Default)]
-struct Service(tokio::sync::Mutex<Option<(tokio::process::Child, String)>>);
+struct Service {
+    process: tokio::sync::Mutex<Option<(tokio::process::Child, String)>>,
+    #[cfg(test)]
+    mock_endpoint: Option<String>,
+}
 
 impl Service {
     pub async fn endpoint(&self) -> Result<String> {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut process = self.0.lock().await;
+        #[cfg(test)]
+        if let Some(endpoint) = &self.mock_endpoint {
+            return Ok(endpoint.clone());
+        }
+        let mut process = self.process.lock().await;
         if let Some((child, endpoint)) = process.as_mut()
             && child.try_wait()?.is_none()
         {
@@ -83,7 +94,7 @@ impl Service {
         if ready.port == 0 || !LABELS.iter().all(|l| ready.labels.iter().any(|v| v == l)) {
             return Err("Missing detector labels".into());
         }
-        let endpoint = format!("http://127.0.0.1:{}/pixels", ready.port);
+        let endpoint = format!("http://127.0.0.1:{}", ready.port);
         *process = Some((child, endpoint.clone()));
         Ok(endpoint)
     }
@@ -102,7 +113,9 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 pub struct Timeline {
     pub session: String,
     pub part: u64,
-    gaps: Vec<f64>,
+    pub(super) gaps: Vec<f64>,
+    #[serde(default)]
+    pub(crate) per_show_archive: bool,
     #[serde(default)]
     pub seconds: f64,
     #[serde(default)]
@@ -115,6 +128,7 @@ impl Timeline {
             session,
             part,
             gaps: if interrupted { vec![0.0] } else { vec![] },
+            per_show_archive: false,
             seconds: 0.0,
             recent_segments: VecDeque::new(),
         }
@@ -157,7 +171,7 @@ impl Timeline {
 
 fn sidecar(path: &Path, name: &str) -> PathBuf {
     let filename = path.file_name().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!(".{filename}.{name}"))
+    super::show_archive::sidecar_path(path, &format!(".{filename}.{name}"))
 }
 
 pub fn protect_source(path: &Path) -> Result<()> {
@@ -193,6 +207,16 @@ pub struct Job {
     pub day: Option<super::archive::Day>,
     #[serde(default)]
     pub previous_highlights: Vec<PathBuf>,
+    #[serde(default)]
+    pub show_archive: Option<super::show_archive::ShowArchive>,
+    #[serde(default)]
+    pub recording_output: Option<PathBuf>,
+    #[serde(default)]
+    archive_finalized: bool,
+}
+
+impl Job {
+    pub(super) fn covered_seconds(&self) -> f64 { self.covered_seconds }
 }
 
 pub(super) struct Highlights {
@@ -392,18 +416,99 @@ impl Highlights {
             covered_seconds: 0.0,
             covered_parts: 0,
             attempt_at: 0,
-            automatic: false, final_export: false, day: None, previous_highlights: vec![],
+            automatic: false, final_export: false, day: None, previous_highlights: vec![], show_archive: None, recording_output: None, archive_finalized: false,
         }
     }
 
     pub(super) fn legacy_days(&self, output: &Path) -> std::collections::HashSet<super::archive::Day> {
         let Ok(root) = output.canonicalize() else { return Default::default() };
-        self.list(&root).into_iter().filter(|job| job.day.is_none() && job.output.is_some())
+        self.list(&root).into_iter().filter(|job| job.day.is_none() && job.show_archive.is_none() && job.output.is_some())
             .filter_map(|job| Self::legacy_day(&root, &job)).collect()
     }
 
     fn legacy_day(root: &Path, job: &Job) -> Option<super::archive::Day> {
         super::archive::known_day(root, job.sources.first()?, job.session_id.as_deref())
+    }
+
+    pub(super) fn broadcast_job(&self, output: &Path, session: &str) -> Option<Job> {
+        let id = Self::broadcast_id(session);
+        let bytes = fs::read(Self::manifest(output, &id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn broadcast_id(session: &str) -> String {
+        Sha256::digest(format!("show:{session}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(super) fn enqueue_broadcast(
+        &self, output: &Path, room: &str, session: &str, sources: Vec<PathBuf>,
+        seconds: f64, final_export: bool, force: bool, emitter: &Arc<dyn Emitter>,
+    ) -> Result<Option<Job>> {
+        let root = output.canonicalize()?;
+        let id = Self::broadcast_id(session);
+        let mut live = self.active.lock();
+        if live.contains_key(&id) { return Ok(None); }
+        let previous = self.broadcast_job(&root, session);
+        let recovery = super::show_archive::prepared(&super::show_archive::transaction(&root, &id))?.is_some();
+        let now = chrono::Utc::now().timestamp();
+        if previous.as_ref().is_some_and(|job|
+            !force && (job.archive_finalized || job.phase == "failed" && now - job.attempt_at < 300
+                || (!final_export && job.sources == sources
+                    && matches!(job.phase.as_str(), "done" | "empty"))))
+        {
+            return Ok(None);
+        }
+        let mut job = previous.unwrap_or_else(|| Self::make_job(sources.clone()));
+        if job.archive_finalized {
+            let source = job.recording_output.clone().ok_or("完整录像路径缺失")?;
+            if !force || !source.is_file() { return Ok(None); }
+            job.sources = vec![source];
+            job.final_export = false;
+        } else {
+            job.final_export |= final_export || recovery;
+            if !recovery { job.sources = sources; }
+        }
+        if job.sources.is_empty() { return Ok(None); }
+        if !recovery {
+            for source in &job.sources { protect_source(source)?; }
+        }
+        if live.values().any(|other| other.sources.iter().any(|p| job.sources.contains(p))) {
+            return Ok(None);
+        }
+        if job.show_archive.is_none() {
+            job.show_archive = Some(super::show_archive::ShowArchive::reserve(&root, room, session, &id)?);
+        }
+        job.id = id;
+        job.session_id = Some(session.into());
+        job.phase = "waiting".into();
+        job.progress = 0;
+        job.detail = None;
+        job.automatic = !force;
+        job.attempt_at = now;
+        if !recovery && !job.archive_finalized { job.covered_seconds = seconds; }
+        self.write(&root, &job, emitter)?;
+        live.insert(job.id.clone(), job.clone());
+        Ok(Some(job))
+    }
+
+    pub(super) fn clean_completed_archives(&self, output: &Path) {
+        let Ok(root) = output.canonicalize() else { return };
+        for job in self.list(&root).into_iter().filter(|job| job.archive_finalized) {
+            let Some(archive) = job.show_archive.filter(|archive| archive.recording.is_file()) else { continue };
+            let result = if archive.in_room_root() {
+                super::show_archive::discard_nested_copies(&root, &archive, &job.id)
+            } else {
+                super::show_archive::remove_local_sidecars(&root, &archive, &job.id)
+            };
+            if let Err(error) = result {
+                tracing::warn!("Could not clean completed archive {}: {error}", job.id);
+            }
+        }
+    }
+
+    pub(super) fn recoverable_broadcasts(&self, output: &Path) -> Vec<Job> {
+        self.list(output).into_iter().filter(|job| job.show_archive.is_some()
+            && job.final_export && !job.archive_finalized).collect()
     }
 
     pub(super) fn enqueue_day(
@@ -413,12 +518,13 @@ impl Highlights {
         let root = output.canonicalize()?;
         let directory = day.directory(&root);
         let mut originals: Vec<_> = archive::entries(&directory)
-            .filter(|path| archive::is_video(path) && !archive::is_daily_export(path))
+            .filter(|path| archive::is_video(path) && !archive::is_daily_export(path)
+                && !Timeline::from_video(path).is_some_and(|t| t.per_show_archive))
             .filter_map(|path| crate::commands::recording_cmd::completed_recording_path(&root, &path).ok())
             .collect();
         let mut fallback = HashMap::<String, Job>::new();
         for job in self.list(&root) {
-            if job.day.is_some() || Self::legacy_day(&root, &job).as_ref() != Some(day)
+            if job.day.is_some() || job.show_archive.is_some() || Self::legacy_day(&root, &job).as_ref() != Some(day)
                 || !job.sources.iter().any(|source| !source.is_file()) {
                 continue;
             }
@@ -592,12 +698,20 @@ impl Highlights {
         }
     }
 
+    #[cfg(test)]
     pub async fn run(
         &self,
         output: &Path,
-        mut job: Job,
+        job: Job,
         seconds: Option<f64>,
         emitter: &Arc<dyn Emitter>,
+    ) {
+        self.run_with_state(output, job, seconds, emitter, None).await;
+    }
+
+    pub(super) async fn run_with_state(
+        &self, output: &Path, mut job: Job, seconds: Option<f64>,
+        emitter: &Arc<dyn Emitter>, state: Option<&crate::config::settings::AppState>,
     ) {
         let _permit = self
             .workers
@@ -610,12 +724,45 @@ impl Highlights {
                 fs::remove_dir_all(&work)?;
             }
             fs::create_dir_all(&work)?;
-            self.process(output, &work, &mut job, emitter).await
+            if let Some(archive) = job.show_archive.clone().filter(|_| job.final_export && !job.archive_finalized) {
+                let root = output.canonicalize()?;
+                let transaction = super::show_archive::transaction(&root, &job.id);
+                let mut prepared = if let Some(state) = super::show_archive::prepared(&transaction)? {
+                    state
+                } else {
+                    self.update(output, &mut job, "cleanup", 0, emitter);
+                    let prepared = super::show_archive::prepare(&root, &transaction, job.session_id.as_deref()
+                        .ok_or("缺少场次 ID")?, &job.sources).await?;
+                    let merged = transaction.join("whole.mp4");
+                    let result = self.process(output, &work, &mut job, emitter, Some(&merged)).await?;
+                    super::show_archive::stage_highlight(&transaction, prepared, result.as_deref(), job.output.as_deref())?
+                };
+                self.update(output, &mut job, "cleanup", 70, emitter);
+                let finished = super::show_archive::finish(&root, &archive, &job.id, &transaction, &mut prepared, state);
+                if crate::commands::recording_cmd::completed_recording_path(&root, &archive.recording).is_ok() {
+                    job.recording_output = Some(archive.recording.clone());
+                }
+                if prepared.has_highlight
+                    && super::show_archive::published_highlight(&archive, &transaction)
+                {
+                    job.output = Some(archive.highlight.clone());
+                }
+                finished?;
+                let rooted = archive.room_exports()?;
+                job.recording_output = Some(rooted.recording.clone());
+                let highlight = prepared.has_highlight.then(|| rooted.highlight.clone());
+                job.show_archive = Some(rooted);
+                job.archive_finalized = true;
+                job.output = None;
+                Ok(highlight)
+            } else {
+                self.process(output, &work, &mut job, emitter, None).await
+            }
         }.await;
         if result.is_ok()
             && let Some(seconds) = seconds
         {
-            job.covered_seconds = seconds;
+            job.covered_seconds = job.covered_seconds.max(seconds);
             job.covered_parts = job.sources.len();
         }
         match result {
@@ -634,6 +781,19 @@ impl Highlights {
             }
         }
         let _ = fs::remove_dir_all(work);
+        if job.archive_finalized && job.final_export
+            && fs::read(Self::manifest(output, &job.id)).ok()
+                .and_then(|bytes| serde_json::from_slice::<Job>(&bytes).ok())
+                .is_some_and(|saved| saved.archive_finalized)
+        {
+            if let Some(archive) = &job.show_archive
+                && let Ok(root) = output.canonicalize()
+                && let Err(error) = super::show_archive::discard_nested_copies(&root, archive, &job.id)
+            {
+                tracing::warn!("Could not clear intermediate archive {}: {error}", job.id);
+            }
+            let _ = fs::remove_dir_all(super::show_archive::transaction(output, &job.id));
+        }
         self.active.lock().remove(&job.id);
     }
 
@@ -643,6 +803,7 @@ impl Highlights {
         work: &Path,
         job: &mut Job,
         emitter: &Arc<dyn Emitter>,
+        merged: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
         self.update(output, job, "analysis", 0, emitter);
         let mut endpoint = None;
@@ -652,8 +813,12 @@ impl Highlights {
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         let mut media = Vec::new();
-        for source in &job.sources {
-            media.push(Media::read(source).await?);
+        if let Some(merged) = merged {
+            media.push(Media::read(merged).await?);
+        } else {
+            for source in &job.sources {
+                media.push(Media::read(source).await?);
+            }
         }
         let total = media.iter().map(|m| m.duration).sum::<f64>();
         let mut offset = 0.0;
@@ -741,11 +906,23 @@ impl Highlights {
         );
         let mut list = String::new();
         let mut expected = 0.0;
+        let mut retained = 0;
+        let mut skipped = 0;
         for (i, &(index, start, duration)) in cuts.iter().enumerate() {
             let name = format!("clip-{i:06}.mp4");
-            encode(&media[index], &work.join(&name), start, duration, canvas).await?;
-            list.push_str(&format!("file '{name}'\n"));
-            expected += duration;
+            let clip = work.join(&name);
+            encode(&media[index], &clip, start, duration, canvas).await?;
+            if has_video_track(&clip).await? {
+                list.push_str(&format!("file '{name}'\n"));
+                expected += duration;
+                retained += 1;
+            } else {
+                skipped += 1;
+                tracing::warn!(
+                    source = %media[index].path.display(), start, duration,
+                    "Skipping highlight clip without a video track"
+                );
+            }
             self.update(
                 output,
                 job,
@@ -753,6 +930,15 @@ impl Highlights {
                 ((i + 1) * 100 / cuts.len()) as u32,
                 emitter,
             );
+        }
+        if skipped != 0 {
+            job.detail = Some(format!("已跳过 {skipped} 个缺少视频轨的片段。"));
+        }
+        if retained == 0 {
+            if merged.is_some() {
+                return Err("命中的精选片段均无视频轨，原分卷已保留。".into());
+            }
+            return Ok(None);
         }
         let playlist = work.join("concat.txt");
         fs::write(&playlist, list)?;
@@ -767,7 +953,7 @@ impl Highlights {
         let final_media = Media::read(&temporary).await?;
         if final_media.video_codec != "h264"
             || final_media.audio_codec.as_deref() != Some("aac")
-            || (expected - final_media.duration).abs() > (0.1 * cuts.len() as f64 + 0.5)
+            || (expected - final_media.duration).abs() > (0.1 * retained as f64 + 0.5)
         {
             return Err("精选文件音视频校验失败".into());
         }
@@ -777,10 +963,21 @@ impl Highlights {
             .arg(&temporary)
             .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"]);
         checked(verify, "验证精选文件可解码").await?;
+        if job.show_archive.is_some() && job.final_export && !job.archive_finalized {
+            return Ok(Some(temporary));
+        }
         Self::publish_export(output, job, &temporary)
     }
 
     fn publish_export(output: &Path, job: &Job, temporary: &Path) -> Result<Option<PathBuf>> {
+        if let Some(archive) = &job.show_archive {
+            let root = output.canonicalize()?;
+            archive.verify(&root, &job.id)?;
+            let destination = &archive.highlight;
+            super::show_archive::publish_preview(temporary, destination)?;
+            mark_export_complete(destination, &job.sources[0]);
+            return Ok(Some(destination.clone()));
+        }
         if let Some(day) = &job.day {
             let root = output.canonicalize()?;
             let dest = day.export(&root);
@@ -842,7 +1039,7 @@ fn link_export(source: &Path, preferred: &Path) -> Result<PathBuf> {
     }
 }
 
-fn mark_export_complete(path: &Path, source: &Path) {
+pub(super) fn mark_export_complete(path: &Path, source: &Path) {
     let started = crate::recording::meta::read_meta(source).map(|m| m.started_at)
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
     crate::recording::meta::ensure_meta(path, &started);
@@ -967,18 +1164,18 @@ impl Gate {
     }
 }
 
-struct Media {
-    path: PathBuf,
-    timeline: Option<Timeline>,
-    duration: f64,
-    width: u32,
-    height: u32,
-    video_codec: String,
-    audio_codec: Option<String>,
+pub(super) struct Media {
+    pub(super) path: PathBuf,
+    pub(super) timeline: Option<Timeline>,
+    pub(super) duration: f64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) video_codec: String,
+    pub(super) audio_codec: Option<String>,
 }
 
 impl Media {
-    async fn read(path: &Path) -> Result<Self> {
+    pub(super) async fn read(path: &Path) -> Result<Self> {
         let mut cmd = Command::new(runtime::tool("ffprobe"));
         cmd.kill_on_drop(true)
             .args([
@@ -1072,20 +1269,20 @@ fn plan_cuts(media: &[Media], ranges: &[(f64, f64)]) -> Vec<(usize, f64, f64)> {
     cuts
 }
 
-fn ffmpeg_command() -> Command {
+pub(super) fn ffmpeg_command() -> Command {
     let mut cmd = Command::new(runtime::tool("ffmpeg"));
     cmd.kill_on_drop(true)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
     cmd
 }
 
-fn ffmpeg() -> Command {
+pub(super) fn ffmpeg() -> Command {
     let mut cmd = ffmpeg_command();
     cmd.arg("-y");
     cmd
 }
 
-async fn checked(mut cmd: Command, stage: &str) -> Result<()> {
+pub(super) async fn checked(mut cmd: Command, stage: &str) -> Result<()> {
     let output = cmd.output().await?;
     if output.status.success() {
         return Ok(());
@@ -1096,16 +1293,49 @@ async fn checked(mut cmd: Command, stage: &str) -> Result<()> {
     )))
 }
 
+async fn overlay_profile(item: &Media, client: &reqwest::Client, endpoint: &str) -> Result<String> {
+    if item.duration < PROFILE_MIN_SECONDS {
+        return Ok(String::new());
+    }
+    let mut frames = Vec::with_capacity(FRAME_SIZE * PROFILE_FRAMES);
+    for index in 1..=PROFILE_FRAMES {
+        let time = item.duration * index as f64 / (PROFILE_FRAMES + 1) as f64;
+        let output = ffmpeg_command()
+            .args(["-ss", &format!("{time:.3}"), "-i"])
+            .arg(&item.path)
+            .args(["-map", "0:v:0", "-an", "-vf", MODEL_SCALE, "-frames:v", "1",
+                "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
+            .output().await?;
+        if output.status.success() && output.stdout.len() == FRAME_SIZE {
+            frames.extend_from_slice(&output.stdout);
+        }
+    }
+    if frames.len() < 5 * FRAME_SIZE {
+        return Ok(String::new());
+    }
+    let profile: String = client
+        .post(format!("{endpoint}/overlay-profile"))
+        .body(frames)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(profile)
+}
+
 async fn scan(
     item: &Media,
     client: &reqwest::Client,
     endpoint: &str,
     mut sample: impl FnMut(f64, bool),
 ) -> Result<()> {
+    let profile = overlay_profile(item, client, endpoint).await?;
+    let pixels = format!("{endpoint}/pixels");
+    let filters = format!("setpts=PTS-STARTPTS,fps=2:start_time=0,{MODEL_SCALE}");
     let mut cmd = ffmpeg_command();
     cmd.args(["-xerror", "-i"]).arg(&item.path)
-        .args(["-map", "0:v:0", "-an", "-vf",
-            "setpts=PTS-STARTPTS,fps=2:start_time=0,scale=640:640:force_original_aspect_ratio=decrease:flags=bicubic,pad=640:640:(ow-iw)/2:(oh-ih)/2:0x727272",
+        .args(["-map", "0:v:0", "-an", "-vf", &filters,
             "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
         .stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
@@ -1128,7 +1358,8 @@ async fn scan(
         }
         let count = frames.len() / FRAME_SIZE;
         let rows: Vec<Vec<String>> = client
-            .post(endpoint)
+            .post(&pixels)
+            .header("X-STR-Overlay-Profile", &profile)
             .body(frames)
             .send()
             .await?
@@ -1160,7 +1391,24 @@ async fn scan(
     Ok(())
 }
 
-async fn encode(
+async fn has_video_track(path: &Path) -> Result<bool> {
+    let output = Command::new(runtime::tool("ffprobe"))
+        .kill_on_drop(true)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=index",
+            "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(AppError::Other(format!(
+            "无法检查精选切片的视频轨。{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+pub(super) async fn encode(
     item: &Media,
     path: &Path,
     start: f64,
@@ -1321,6 +1569,151 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archives_broadcast_with_and_without_highlights_and_resumes_trash() {
+        use axum::{Router, body::Bytes, extract::DefaultBodyLimit, routing::post};
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("str-show-archive-{}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let mut fixture = Vec::new();
+        for (id, size) in ["96x64", "64x96"].into_iter().enumerate() {
+            let path = root.join(format!("fixture{id}.mp4"));
+            let mut cmd = ffmpeg();
+            cmd.args(["-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=10"),
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "3",
+                "-c:v", "libx264", "-c:a", "aac"]).arg(&path);
+            checked(cmd, "archive fixture").await.unwrap();
+            fixture.push(path);
+        }
+        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let shows = super::super::shows::Shows::default();
+        for (room, hits) in [("chaturbate~hit_room", true), ("empty", false), ("invalid", false), ("collision", false)] {
+            let app = Router::new().route("/pixels", post(move |bytes: Bytes| async move {
+                let tags = if hits { vec!["breasts"] } else { vec![] };
+                axum::Json(vec![tags; bytes.len() / FRAME_SIZE])
+            })).layer(DefaultBodyLimit::max(FRAME_SIZE * BATCH));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let mut manager = Highlights::default();
+            manager.model.mock_endpoint = Some(format!("http://{addr}"));
+            let dir = root.join(room).join("2026-12-11");
+            fs::create_dir_all(&dir).unwrap();
+            let mut sources = Vec::new();
+            let mut previous: Option<Timeline> = None;
+            for index in 0..2 {
+                let base = dir.join(format!("part{index}"));
+                let source = base.with_extension("mp4");
+                fs::copy(&fixture[if hits { index } else { 0 }], &source).unwrap();
+                let mut part = shows.register(&root, room, &base, previous.as_ref()).unwrap().timeline;
+                part.seconds = 3.0;
+                if index == 1 { part.gaps.push(0.5); }
+                part.attach(&base, "mp4").unwrap();
+                mark_export_complete(&source, &source);
+                sources.push(source);
+                previous = Some(part);
+            }
+            shows.observe(&root, room, false, 0).unwrap();
+            shows.seal_elapsed(&root, room, 1800).unwrap();
+            let show = shows.list(&root, room).unwrap().remove(0);
+            assert!(show.all_parts_ready(&sources));
+            let job = manager.enqueue_broadcast(&root, room, &show.id, sources.clone(),
+                6.0, true, false, &emitter).unwrap().unwrap();
+            let archive = job.show_archive.clone().unwrap();
+            let rooted = archive.room_exports().unwrap();
+            let transaction = super::super::show_archive::transaction(&root, &job.id);
+            if hits {
+                fs::create_dir_all(&transaction).unwrap();
+                fs::write(transaction.join("trash-failure"), []).unwrap();
+            }
+            if room == "invalid" {
+                fs::write(&sources[1], b"corrupt").unwrap();
+            }
+            if room == "collision" {
+                fs::write(&rooted.recording, b"unrelated").unwrap();
+            }
+            manager.run(&root, job, None, &emitter).await;
+            let mut saved = manager.broadcast_job(&root, &show.id).unwrap();
+            if room == "invalid" {
+                assert_eq!(saved.phase, "failed", "{:?}", saved.detail);
+                assert!(sources.iter().all(|p| p.is_file()));
+                assert!(!archive.recording.exists() && !archive.highlight.exists());
+                server.abort();
+                continue;
+            }
+            if room == "collision" {
+                assert_eq!(saved.phase, "failed");
+                assert_eq!(fs::read(&rooted.recording).unwrap(), b"unrelated");
+                assert!(sources.iter().all(|p| p.is_file()));
+                fs::remove_file(&rooted.recording).unwrap();
+            }
+            if hits {
+                assert_eq!(saved.phase, "failed");
+                assert!(rooted.recording.is_file() && rooted.highlight.is_file());
+                assert!(archive.recording.is_file() && archive.highlight.is_file());
+                assert!(transaction.join("ready.json").is_file());
+                fs::remove_file(transaction.join("trash-failure")).unwrap();
+            }
+            if hits || room == "collision" {
+                // A fresh manager must resume from the prepared transaction even after
+                // the originals have moved into the recoverable staging bundle.
+                let restarted = Highlights::default();
+                let retry = restarted.enqueue_broadcast(&root, room, &show.id, vec![],
+                    6.0, true, true, &emitter).unwrap().unwrap();
+                restarted.run(&root, retry, None, &emitter).await;
+                saved = restarted.broadcast_job(&root, &show.id).unwrap();
+            }
+            assert_eq!(saved.phase, if hits { "done" } else { "empty" }, "{:?}", saved.detail);
+            assert_eq!(saved.recording_output.as_ref(), Some(&rooted.recording));
+            assert_eq!(saved.output.as_ref(), hits.then_some(&rooted.highlight));
+            assert!(!archive.directory.exists());
+            assert_eq!(rooted.highlight.is_file(), hits);
+            assert!(sources.iter().all(|p| !p.exists()));
+            assert!(!transaction.exists());
+            let trash = transaction.parent().unwrap().join("test-trash").join(&saved.id);
+            for source in &sources {
+                assert!(trash.join(source.strip_prefix(&root).unwrap()).is_file());
+            }
+            let timeline = Timeline::from_video(&rooted.recording).unwrap();
+            assert!(source_protected(&rooted.recording));
+            assert!(validate_sources(&root, vec![rooted.recording.clone()]).is_ok());
+            if hits {
+                assert!(validate_sources(&root, vec![rooted.highlight.clone()]).is_err());
+            }
+            assert!((timeline.seconds - 6.0).abs() < 0.3);
+            assert!(timeline.gaps.iter().any(|gap| (gap - 3.5).abs() < 0.15));
+            let room_dir = root.join(room);
+            let entries: Vec<_> = fs::read_dir(&room_dir).unwrap().flatten()
+                .map(|entry| entry.path()).filter(|file| file.is_file()).collect();
+            assert_eq!(entries.len(), if hits { 2 } else { 1 });
+            for path in &entries {
+                assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
+                assert!(crate::commands::recording_cmd::completed_recording_path(&root, path).is_ok());
+            }
+            // A second startup cleanup must preserve the relocated files and never recreate sidecars.
+            manager.clean_completed_archives(&root);
+            assert_eq!(fs::read_dir(&room_dir).unwrap().flatten().filter(|entry| entry.path().is_file()).count(), entries.len());
+            for path in std::iter::once(&rooted.recording).chain(saved.output.iter()) {
+                let mut cmd = ffmpeg_command();
+                cmd.args(["-xerror", "-i"]).arg(path)
+                    .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"]);
+                checked(cmd, "verify finalized archive decodes with audio").await.unwrap();
+            }
+            if hits {
+                let regen = manager.enqueue_broadcast(&root, room, &show.id, vec![rooted.recording.clone()],
+                    6.0, true, true, &emitter).unwrap().unwrap();
+                manager.run(&root, regen, None, &emitter).await;
+                let regenerated = manager.broadcast_job(&root, &show.id).unwrap();
+                assert_eq!(regenerated.phase, "done", "{:?}", regenerated.detail);
+                assert_eq!(regenerated.output.as_ref(), Some(&rooted.highlight));
+                assert!(!archive.directory.exists());
+            }
+            server.abort();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn sealed_highlights_keep_originals_even_after_verified_export() {
         let root = std::env::temp_dir().canonicalize().unwrap().join(format!("str-final-{}", rand::random::<u64>()));
@@ -1430,6 +1823,44 @@ mod tests {
         assert!(manager.enqueue_day(&root, &day, false, &emitter).unwrap().is_none());
         assert!(one.exists() && two.exists() && legacy.exists());
         assert!(validate_sources(&root, vec![export]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn skips_an_audio_only_cut_and_publishes_the_valid_video() {
+        use super::super::archive::Day;
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("str-audio-only-cut-{}", rand::random::<u64>()));
+        let day = Day::new("room", chrono::NaiveDate::from_ymd_opt(2026, 10, 17).unwrap()).unwrap();
+        let directory = day.directory(&root);
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source.mp4");
+        let mut synth = ffmpeg();
+        synth.args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+            "-itsoffset", "3", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=3",
+            "-map", "1:v:0", "-map", "0:a:0", "-c:v", "libx264", "-c:a", "aac"])
+            .arg(&source);
+        checked(synth, "generate delayed video").await.unwrap();
+        crate::recording::meta::ensure_meta(&source, "2026-10-17T04:00:00Z");
+        crate::recording::meta::set_status(&source, "finish");
+        let mut timeline = Timeline::new("test-session".into(), 1, false);
+        timeline.gaps.extend([2.0, 3.0]);
+        timeline.attach(&source.with_extension(""), "mp4").unwrap();
+
+        let manager = Highlights::default();
+        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let job = manager.enqueue_day(&root, &day, false, &emitter).unwrap().unwrap();
+        let frames = b"111100111111".to_vec();
+        let cache = Highlights::work_root(&root).join(format!("{}-scan-0.cache", job.id));
+        ScanCache::write(&cache, &source, frames).unwrap();
+
+        manager.run(&root, job, None, &emitter).await;
+        let finished = manager.list(&root).pop().unwrap();
+        assert_eq!(finished.phase, "done", "{:?}", finished.detail);
+        assert_eq!(finished.detail.as_deref(), Some("已跳过 1 个缺少视频轨的片段。"));
+        let published = Media::read(&finished.output.unwrap()).await.unwrap();
+        assert!((published.duration - 3.0).abs() < 0.5);
+        assert!(source.is_file());
         fs::remove_dir_all(root).unwrap();
     }
 

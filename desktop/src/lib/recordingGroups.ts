@@ -15,7 +15,8 @@ export function recordingName(file: RecordingFile) {
 	const legacy = /^(.*?)(?:_part\d+)?_(\d{8})_(\d{6})$/.exec(stem);
 	const parsed = current || legacy;
 	const stamp = parsed ? `${parsed[2]}_${parsed[3]}` : null;
-	const username = parsed?.[1] ?? stem;
+	const archived = file.per_show_archive && /^00_(.*)_\d{4}-\d{2}-\d{2}_\d{6}(?:_\d+)?$/.exec(stem);
+	const username = parsed?.[1] ?? (archived ? archived[1] : stem);
 	return {
 		username: username.replace(/^chaturbate~/, ""),
 		stamp,

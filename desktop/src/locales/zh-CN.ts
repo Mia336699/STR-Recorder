@@ -1,7 +1,7 @@
 import { zhUI } from "./ui";
 export default {
  clips: {"mode": "录完后生成精选", "switching": "正在保存设置…", "stopping": "正在停止录制…"},
- highlights: {"archiveSkipped": "有 {count} 个归档项目仍在原位置，详情见录制目录 .str-archive-moves/report.txt。", "generate": "生成精选", "regenerate": "重新生成精选", "retry": "重试精选", "mergeFailed": "合并失败，分片已保留", "retryMerge": "重试合并", "filterProtected": "受保护的原录像和仅预览的短片会保留，并继续执行后续模块。", "cleanup": "清理已验证的原录像", "runningCount": "精选视频 · 生成中 {count}", "queuedCount": "排队 {count}", "auto": "自动生成精选", "autoHint": "按开播日期更新每天的精选，原录像始终保留。", "playDay": "播放当日精选","title": "精选视频", "play": "播放精选", "waiting": "精选排队中", "analysis": "正在分析", "export": "正在导出", "empty": "未发现命中", "failed": "精选失败，可重试", "done": "精选已完成"},
+ highlights: {"retryArchive": "重试归档", "playRecording": "播放完整录像", "archiveSkipped": "有 {count} 个归档项目仍在原位置，详情见录制目录 .str-archive-moves/report.txt。", "generate": "生成精选", "regenerate": "重新生成精选", "retry": "重试精选", "mergeFailed": "合并失败，分片已保留", "retryMerge": "重试合并", "filterProtected": "受保护的原录像和仅预览的短片会保留，并继续执行后续模块。", "cleanup": "正在合并或校验归档", "runningCount": "精选视频 · 生成中 {count}", "queuedCount": "排队 {count}", "auto": "自动生成精选", "autoHint": "直播结束后按场次保存完整录像和精选。校验成功后，原分卷移入废纸篓。", "playDay": "播放当日精选","title": "精选视频", "play": "播放精选", "waiting": "精选排队中", "analysis": "正在分析", "export": "正在导出", "empty": "未发现命中", "failed": "精选失败，可重试", "done": "精选已完成"},
  ui: zhUI,
     livePreview: {
         volume: "音量",
@@ -98,7 +98,7 @@ export default {
 		submitting: "添加中...",
 		done: "已添加主播 {name}",
 	},
-	recordings: {
+	recordings: { "mergingTasks": "视频合并", "generatingHighlights": "精选生成", "noActiveTasks": "当前没有进行中的任务", "activeCount": "进行中的任务 {count} 项",
 		title: "录制文件",
 		subtitle: {
 			total: "共 {count} 个文件",

@@ -24,6 +24,7 @@ pub struct RecordingFile {
     pub part_index: Option<u8>,
     pub session_id: Option<String>,
     pub session_part: Option<u64>,
+    pub per_show_archive: bool,
     pub is_recording: bool,
     pub record_duration_secs: Option<u64>,
     pub video_duration_secs: Option<u64>,
@@ -94,26 +95,17 @@ fn collect_from_meta(
             collect_from_meta(&path, files, sessions, merging, merge_format)?;
         } else if path.is_file() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.starts_with('.') || !name.ends_with(".json") {
-                continue;
-            }
-
-            let stem = match name.strip_prefix('.').and_then(|s| s.strip_suffix(".json")) {
-                Some(s) if !s.is_empty() => s,
-                _ => continue,
+            let mut video_path = if crate::recording::show_archive::catalog(dir).is_some()
+                || crate::recording::show_archive::room_video_catalog(&path).is_some()
+            {
+                if !name.starts_with("00_") || !name.ends_with(".mp4") { continue; }
+                path
+            } else {
+                let Some(stem) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".json")) else {
+                    continue;
+                };
+                path.with_file_name(format!("{stem}.{merge_format}"))
             };
-
-            let meta = match crate::recording::meta::read_meta(
-                &path
-                    .parent()
-                    .unwrap_or(dir)
-                    .join(format!("{}.{}", stem, merge_format)),
-            ) {
-                Some(m) => m,
-                None => continue,
-            };
-
-            let mut video_path = path.with_file_name(format!("{stem}.{merge_format}"));
             if !video_path.is_file() {
                 for extension in ["mp4", "mkv", "ts"] {
                     let candidate = video_path.with_extension(extension);
@@ -123,7 +115,9 @@ fn collect_from_meta(
                     }
                 }
             }
-            if crate::recording::archive::is_daily_export(&video_path) { continue; }
+            let Some(meta) = crate::recording::meta::read_meta(&video_path) else { continue };
+            if crate::recording::archive::is_daily_export(&video_path)
+                || crate::recording::show_archive::has_root_copy(&video_path) { continue; }
             let timeline = crate::recording::highlights::Timeline::from_video(&video_path)
                 .or_else(|| crate::recording::highlights::Timeline::for_directory(&video_path.with_extension("")));
 
@@ -147,6 +141,7 @@ fn collect_from_meta(
                     part_index: meta.part_index,
                     session_id: timeline.as_ref().map(|t| t.session.clone()),
                     session_part: timeline.as_ref().map(|t| t.part),
+                    per_show_archive: timeline.as_ref().is_some_and(|t| t.per_show_archive),
                     is_recording: false,
                     record_duration_secs: None,
                     video_duration_secs: meta.video_duration_secs,
@@ -155,7 +150,7 @@ fn collect_from_meta(
                     module_outputs: meta.module_outputs,
                 });
             } else {
-                let session_dir = path.parent().unwrap_or(dir).join(stem);
+                let session_dir = video_path.with_extension("");
 
                 if let Some((_, dt)) = sessions.iter().find(|(sp, _)| sp == &session_dir) {
                     let local: chrono::DateTime<chrono::Local> = (*dt).into();
@@ -175,6 +170,7 @@ fn collect_from_meta(
                         part_index: meta.part_index,
                     session_id: timeline.as_ref().map(|t| t.session.clone()),
                     session_part: timeline.as_ref().map(|t| t.part),
+                    per_show_archive: timeline.as_ref().is_some_and(|t| t.per_show_archive),
                         is_recording: true,
                         record_duration_secs: Some(elapsed),
                         video_duration_secs: None,
@@ -192,6 +188,7 @@ fn collect_from_meta(
                     part_index: meta.part_index,
                     session_id: timeline.as_ref().map(|t| t.session.clone()),
                     session_part: timeline.as_ref().map(|t| t.part),
+                    per_show_archive: timeline.as_ref().is_some_and(|t| t.per_show_archive),
                         is_recording: false,
                         record_duration_secs: None,
                         video_duration_secs: None,

@@ -67,6 +67,7 @@ pub fn known_day(root: &Path, path: &Path, session: Option<&str>) -> Option<Day>
 }
 
 pub fn is_daily_export(path: &Path) -> bool {
+    if super::show_archive::is_highlight(path) { return true; }
     let Some(root) = path.ancestors().nth(3) else { return false };
     Day::from_path(root, path).is_some_and(|day| day.export(root) == path)
 }
@@ -213,7 +214,7 @@ pub fn migrate(root: &Path, state: &AppState) -> Result<Vec<String>> {
         if room.file_name().and_then(|p| p.to_str()).is_none_or(|n|
             Day::new(n, Local::now().date_naive()).is_none()) { continue; }
         for old in entries(&room).filter(|p| is_video(p) && p.symlink_metadata().is_ok_and(|m| m.is_file())) {
-            if pending.contains(&old) { continue; }
+            if pending.contains(&old) || super::show_archive::room_video_catalog(&old).is_some() { continue; }
             let timeline = highlights::Timeline::from_video(&old);
             let day = known_day(&root, &old, timeline.as_ref().map(|t| t.session.as_str()));
             if !meta::read_meta(&old).is_some_and(|m| matches!(m.status.as_str(), "finish" | "pp_error")) { continue; }

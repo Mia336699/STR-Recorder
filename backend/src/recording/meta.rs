@@ -100,9 +100,8 @@ pub struct VideoMeta {
 /// 根据视频文件路径计算对应的元数据文件路径（`.{stem}.json`）。
 /// Compute the metadata file path for a given video file path (`.{stem}.json`).
 pub fn meta_path_for(video_path: &Path) -> Option<PathBuf> {
-    let parent = video_path.parent()?;
     let stem = video_path.file_stem()?.to_str()?;
-    Some(parent.join(format!(".{}.json", stem)))
+    Some(super::show_archive::sidecar_path(video_path, &format!(".{stem}.json")))
 }
 
 /// 读取视频文件对应的元数据，若文件不存在或解析失败则返回 `None`。
