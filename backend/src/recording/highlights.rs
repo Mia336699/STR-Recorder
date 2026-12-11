@@ -1836,21 +1836,23 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let source = directory.join("source.mp4");
         let mut synth = ffmpeg();
+        // Use an audio-only tail. FFmpeg versions differ in whether a delayed
+        // video stream acquires an initial frame during muxing or seeking.
         synth.args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6",
-            "-itsoffset", "3", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=3",
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=3",
             "-map", "1:v:0", "-map", "0:a:0", "-c:v", "libx264", "-c:a", "aac"])
             .arg(&source);
-        checked(synth, "generate delayed video").await.unwrap();
+        checked(synth, "generate recording with an audio-only tail").await.unwrap();
         crate::recording::meta::ensure_meta(&source, "2026-10-17T04:00:00Z");
         crate::recording::meta::set_status(&source, "finish");
         let mut timeline = Timeline::new("test-session".into(), 1, false);
-        timeline.gaps.extend([2.0, 3.0]);
+        timeline.gaps.extend([3.0, 4.0]);
         timeline.attach(&source.with_extension(""), "mp4").unwrap();
 
         let manager = Highlights::default();
         let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
         let job = manager.enqueue_day(&root, &day, false, &emitter).unwrap().unwrap();
-        let frames = b"111100111111".to_vec();
+        let frames = b"111111001111".to_vec();
         let cache = Highlights::work_root(&root).join(format!("{}-scan-0.cache", job.id));
         ScanCache::write(&cache, &source, frames).unwrap();
 
