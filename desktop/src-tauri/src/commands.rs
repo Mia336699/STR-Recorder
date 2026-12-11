@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use stripchat_recorder_lib::{
-    commands::{postprocess_cmd, recording_cmd, settings_cmd},
+    commands::{recording_cmd, settings_cmd},
     config::settings::Settings,
     core::{emitter::EmitterExt, error::AppError},
     postprocess::pipeline::PipelineConfig,
@@ -127,7 +127,13 @@ pub async fn start_recording(
     username: String,
     state: State<'_, DesktopState>,
 ) -> CmdResult<serde_json::Value> {
-    let (playlist_url, audio_url) = if let Some(url) = state.monitor.get_cached_playlist_url(&username) {
+    start_room(&state, &username, true).await
+}
+
+async fn start_room(
+    state: &DesktopState, username: &str, allow_cached: bool,
+) -> CmdResult<serde_json::Value> {
+    let (playlist_url, audio_url) = if let Some(url) = allow_cached.then(|| state.monitor.get_cached_playlist_url(username)).flatten() {
         url
     } else {
         let settings = state.app_state.get_settings();
@@ -142,14 +148,14 @@ pub async fn start_recording(
             settings.preferred_resolution,
             &settings.resolution_preference,
         );
-        let info = api.get_stream_info(&username, true).await.map_err(map_err)?;
+        let info = api.get_stream_info(username, true).await.map_err(map_err)?;
         info.playlist_url
             .map(|url| (url,info.audio_playlist_url))
             .ok_or_else(|| format!("Stream offline: {}", username))?
     };
     let path = state
         .recorder
-        .start_recording_with_audio(&username, &playlist_url, audio_url, Arc::clone(&state.emitter))
+        .start_recording_with_audio(username, &playlist_url, audio_url, Arc::clone(&state.emitter))
         .await
         .map_err(map_err)?;
     Ok(serde_json::json!({ "path": path }))
@@ -275,6 +281,33 @@ pub async fn sync_mouflon_keys(state: State<'_, DesktopState>) -> CmdResult<serd
 // ─── Recordings ───────────────────────────────────────────────────────────────
 
 #[tauri::command]
+pub fn tasks_paused(state: State<'_, DesktopState>) -> bool {
+    state.recorder.tasks_paused()
+}
+
+#[tauri::command]
+pub async fn cancel_all_tasks(state: State<'_, DesktopState>) -> CmdResult<()> {
+    state.recorder.pause_tasks().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn restart_all_tasks(state: State<'_, DesktopState>) -> CmdResult<Vec<String>> {
+    let (rooms, mut errors) = state.recorder.restart_tasks(&state.emitter).await.map_err(map_err)?;
+    for room in rooms {
+        if state.recorder.is_recording(&room)
+            || !state.app_state.get_streamers().iter().any(|streamer| streamer.username == room)
+        {
+            continue;
+        }
+        if let Err(error) = start_room(&state, &room, false).await {
+            errors.push(format!("{room}: {error}"));
+        }
+    }
+    Ok(errors)
+}
+
+#[tauri::command]
 pub async fn list_highlights(state: State<'_, DesktopState>) -> CmdResult<Vec<stripchat_recorder_lib::recording::highlights::Job>> {
     Ok(state.recorder.list_highlights())
 }
@@ -377,18 +410,7 @@ pub async fn run_postprocess_cmd(
     if state.exiting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is finalizing recordings".into());
     }
-    let pipeline = state.app_state.get_pipeline();
-    if pipeline.nodes.is_empty() {
-        return Err("后处理流水线为空".to_string());
-    }
-    let video_path = std::path::PathBuf::from(&path);
-    let emitter = Arc::clone(&state.emitter);
-    let app_state = Arc::clone(&state.app_state);
-    app_state.pp_task_enqueue(&path);
-    emitter.emit("postprocess-waiting", &serde_json::json!({ "path": path }));
-    tokio::task::spawn_blocking(move || {
-        postprocess_cmd::run_postprocess_for_path_inner(&video_path, &pipeline, &emitter, &app_state);
-    });
+    state.recorder.queue_postprocess(path.into(), state.emitter.clone(), false).map_err(map_err)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -400,20 +422,8 @@ pub async fn run_postprocess_batch(
     if state.exiting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is finalizing recordings".into());
     }
-    let pipeline = state.app_state.get_pipeline();
-    if pipeline.nodes.is_empty() {
-        return Err("后处理流水线为空".to_string());
-    }
     for path in paths {
-        let video_path = std::path::PathBuf::from(&path);
-        let emitter = Arc::clone(&state.emitter);
-        let app_state = Arc::clone(&state.app_state);
-        let pipeline = pipeline.clone();
-        app_state.pp_task_enqueue(&path);
-        emitter.emit("postprocess-waiting", &serde_json::json!({ "path": path }));
-        tokio::task::spawn_blocking(move || {
-            postprocess_cmd::run_postprocess_for_path_inner(&video_path, &pipeline, &emitter, &app_state);
-        });
+        state.recorder.queue_postprocess(path.into(), state.emitter.clone(), false).map_err(map_err)?;
     }
     Ok(serde_json::json!({ "ok": true }))
 }

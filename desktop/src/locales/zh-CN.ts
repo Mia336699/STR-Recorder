@@ -98,7 +98,7 @@ export default {
 		submitting: "添加中...",
 		done: "已添加主播 {name}",
 	},
-	recordings: { "mergingTasks": "视频合并", "generatingHighlights": "精选生成", "noActiveTasks": "当前没有进行中的任务", "activeCount": "进行中的任务 {count} 项",
+	recordings: { cancelAllTasks: "取消所有任务", restartAllTasks: "重启所有任务", allTasksConfirm: "将停止录制、精选和后处理。为保存已录内容，录像合并会先完成。", allTasksPaused: "任务已停止，可点击「重启所有任务」重新排队。", "mergingTasks": "视频合并", "generatingHighlights": "精选生成", "noActiveTasks": "当前没有进行中的任务", "activeCount": "进行中的任务 {count} 项",
 		title: "录制文件",
 		subtitle: {
 			total: "共 {count} 个文件",

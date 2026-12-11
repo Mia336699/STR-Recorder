@@ -244,10 +244,45 @@
         previous_highlights?: string[];
         show_archive?: { room: string; started_at: string; directory: string } | null;
         recording_output?: string | null;
-        phase: "waiting" | "analysis" | "export" | "empty" | "failed" | "cleanup" | "done";
+        phase: "waiting" | "analysis" | "export" | "empty" | "failed" | "cleanup" | "done" | "cancelled";
         progress: number;
         detail: string | null;
         output: string | null;
+    }
+
+    const tasksPaused = ref(false);
+    const taskAction = ref<"cancel" | "restart" | null>(null);
+
+    async function controlAllTasks(action: "cancel" | "restart") {
+        if (taskAction.value) return;
+        taskAction.value = action;
+        try {
+            if ((action === "cancel" || !tasksPaused.value) && activeCount.value) {
+                const confirmed = await confirm({
+                    title: t(action === "cancel" ? "recordings.cancelAllTasks" : "recordings.restartAllTasks"),
+                    message: t("recordings.allTasksConfirm"),
+                    confirmText: t(action === "cancel" ? "recordings.cancelAllTasks" : "recordings.restartAllTasks"),
+                });
+                if (!confirmed) return;
+            }
+            if (action === "cancel") {
+                await call("cancel_all_tasks");
+            } else {
+                const failures = await call<string[]>("restart_all_tasks");
+                if (failures.length) toast(failures.join("\n"), "error");
+            }
+        } catch (error) {
+            toast(String(error), "error");
+        } finally {
+            try {
+                tasksPaused.value = await call<boolean>("tasks_paused");
+                await load();
+            } catch (error) {
+                toast(String(error), "error");
+            } finally {
+                taskAction.value = null;
+            }
+        }
     }
 
     const highlightJobs = ref<Record<string, HighlightJob>>({});
@@ -336,8 +371,9 @@
         unlisteners.push(await on("highlights-status", payload => {
             const job = payload as HighlightJob;
             highlightJobs.value[job.id] = job;
-            if (["done", "empty", "failed"].includes(job.phase)) void load();
+            if (["done", "empty", "failed", "cancelled"].includes(job.phase)) void load();
         }));
+        tasksPaused.value = await call<boolean>("tasks_paused").catch(() => false);
         const listed = await call<HighlightJob[]>("list_highlights").catch(() => []);
         for (const job of listed) {
             if (!highlightJobs.value[job.id]) highlightJobs.value[job.id] = job;
@@ -594,13 +630,18 @@
 			}),
 		);
 
+        unlisteners.push(await on("postprocess-cancelled", payload => {
+            ppRemoveFile((payload as { path: string }).path);
+            void load();
+        }));
+
 		unlisteners.push(
 			await on("postprocess-done", async (payload) => {
 				const p = payload as {
 					path: string;
 					results: { moduleId: string; success: boolean; message: string }[];
 				};
-				const wasCancelledByDelete = ppCancelledByDelete.has(p.path);
+				const wasCancelled = ppCancelledByDelete.has(p.path) || taskAction.value !== null;
 				ppCancelledByDelete.delete(p.path);
 				handlePostprocessDone(
 					p,
@@ -608,7 +649,7 @@
 						await load();
 						syncModuleOutputsFromFiles();
 					},
-					() => wasCancelledByDelete,
+					() => wasCancelled,
 				);
 			}),
 		);
@@ -783,10 +824,17 @@
   <header class="page-heading">
     <div><h1>{{ t('recordings.title') }}</h1><p>{{ t('recordings.activeCount', { count: activeCount }) }}<span v-if="totalRecordingSpeed > 0"> · {{ formatSize(totalRecordingSpeed) }}/s</span></p></div>
     <div class="flex flex-wrap gap-2">
-      <Button variant="outline" @click="chooseHighlightSource">{{ t('highlights.generate') }}</Button>
+      <Button variant="outline" :disabled="!!taskAction || tasksPaused || !activeCount" @click="controlAllTasks('cancel')">
+        <Loader2 v-if="taskAction === 'cancel'" class="size-4 animate-spin" />{{ t('recordings.cancelAllTasks') }}
+      </Button>
+      <Button variant="outline" :disabled="!!taskAction" @click="controlAllTasks('restart')">
+        <Loader2 v-if="taskAction === 'restart'" class="size-4 animate-spin" />{{ t('recordings.restartAllTasks') }}
+      </Button>
+      <Button variant="outline" :disabled="tasksPaused || !!taskAction" @click="chooseHighlightSource">{{ t('highlights.generate') }}</Button>
       <Button variant="outline" @click="openDirectory"><FolderOpen class="size-4" />{{ t('ui.openFolder') }}</Button>
     </div>
   </header>
+  <p v-if="tasksPaused" class="mb-3 text-sm text-muted-foreground" role="status">{{ t('recordings.allTasksPaused') }}</p>
   <div v-if="diskSpace && diskSpace.available_bytes < 5 * 1024 ** 3" class="detail-warning mb-4" role="status">{{ t('ui.available',{size:formatSize(diskSpace.available_bytes)}) }}</div>
   <div class="view-toolbar">
     <div class="filter-tabs" role="tablist" :aria-label="t('recordings.title')">

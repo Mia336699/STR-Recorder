@@ -67,6 +67,12 @@ struct Capture {
     recent_segments: HashSet<(u32, [u8; 32])>,
 }
 
+#[derive(Default)]
+struct TaskBatch {
+    rooms: Vec<String>,
+    postprocess: HashSet<PathBuf>,
+}
+
 /// 录制管理器，管理所有主播的录制会话。
 /// Recording manager that manages all streamer recording sessions.
 pub struct RecorderManager {
@@ -74,6 +80,7 @@ pub struct RecorderManager {
     shows: Shows,
     show_deadlines: parking_lot::Mutex<HashMap<(PathBuf, String), i64>>,
     lifecycle: tokio::sync::Mutex<()>,
+    task_batch: parking_lot::Mutex<Option<TaskBatch>>,
     shutting_down: AtomicBool,
     archive_ready: AtomicBool,
     pending_tasks: AtomicUsize,
@@ -123,6 +130,7 @@ impl RecorderManager {
             shows: Default::default(),
             show_deadlines: Default::default(),
             lifecycle: Default::default(),
+            task_batch: Default::default(),
             shutting_down: AtomicBool::new(false),
             archive_ready: AtomicBool::new(true),
             pending_tasks: AtomicUsize::new(0),
@@ -134,6 +142,110 @@ impl RecorderManager {
             merging_dirs: RwLock::new(HashSet::new()),
             waiting_merge_dirs: RwLock::new(HashSet::new()),
         })
+    }
+
+    pub fn tasks_paused(&self) -> bool {
+        self.highlights.paused()
+    }
+
+    pub async fn pause_tasks(self: &Arc<Self>) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.pause_tasks_locked().await;
+    }
+
+    async fn pause_tasks_locked(self: &Arc<Self>) {
+        {
+            let mut batches = self.task_batch.lock();
+            self.highlights.set_paused(true);
+            let batch = batches.get_or_insert_with(TaskBatch::default);
+            batch.rooms.extend(self.sessions.read().keys().cloned());
+            batch.rooms.sort();
+            batch.rooms.dedup();
+            for task in self.state.pp_tasks.read().values()
+                .filter(|task| matches!(task.status.as_str(), "waiting" | "running"))
+            {
+                self.state.pp_task_cancel(&task.path);
+                batch.postprocess.insert(PathBuf::from(&task.path));
+            }
+        }
+        let rooms: Vec<_> = self.sessions.read().keys().cloned().collect();
+        let mut stops = tokio::task::JoinSet::new();
+        for room in rooms {
+            let manager = self.clone();
+            stops.spawn(async move { let _ = manager.stop_session(&room).await; });
+        }
+        while stops.join_next().await.is_some() {}
+        // A capture's last merge is required to save its already recorded media.
+        // Other in-progress recording merges use the same safe completion path.
+        while !self.highlights.is_idle()
+            || self.pending_tasks.load(Ordering::SeqCst) > 0
+            || self.state.pp_tasks.read().values().any(|task|
+                matches!(task.status.as_str(), "waiting" | "running"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    pub async fn restart_tasks(
+        self: &Arc<Self>, emitter: &Arc<dyn Emitter>,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Application is shutting down".into());
+        }
+        self.pause_tasks_locked().await;
+        let batch = {
+            let mut batch = self.task_batch.lock();
+            self.highlights.set_paused(false);
+            batch.take().unwrap_or_default()
+        };
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        let (jobs, mut errors) = self.highlights.restart_cancelled(&output, emitter);
+        for job in jobs {
+            let room = job.show_archive.as_ref().map(|archive| archive.room.clone())
+                .or_else(|| job.day.as_ref().map(|day| day.room.clone()));
+            let broadcast = room.map(|room| (room, job.covered_seconds()));
+            self.spawn_highlights(output.clone(), job, broadcast, emitter.clone());
+        }
+        for path in batch.postprocess {
+            if let Err(error) = self.queue_postprocess(path, emitter.clone(), false) {
+                errors.push(error.to_string());
+            }
+        }
+        Ok((batch.rooms, errors))
+    }
+
+    pub fn queue_postprocess(
+        &self, path: PathBuf, emitter: Arc<dyn Emitter>, defer_if_paused: bool,
+    ) -> Result<()> {
+        let pipeline = self.state.get_pipeline();
+        if pipeline.nodes.is_empty() {
+            return Err("后处理流水线为空".into());
+        }
+        let root = PathBuf::from(self.state.get_settings().output_dir);
+        let path = crate::commands::recording_cmd::completed_recording_path(&root, &path)?;
+        let mut batch = self.task_batch.lock();
+        if let Some(batch) = batch.as_mut() {
+            if defer_if_paused {
+                batch.postprocess.insert(path);
+                return Ok(());
+            }
+            return Err("任务已全部停止，请先重启任务。".into());
+        }
+        let key = path.to_string_lossy();
+        if self.state.pp_tasks.read().get(key.as_ref()).is_some_and(|task|
+            matches!(task.status.as_str(), "waiting" | "running"))
+        {
+            return Ok(());
+        }
+        self.state.pp_task_enqueue(&key);
+        crate::recording::meta::set_status(&path, "pp_waiting");
+        emitter.emit("postprocess-waiting", &serde_json::json!({ "path": key }));
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::commands::postprocess_cmd::run_postprocess_for_path_inner(&path, &pipeline, &emitter, &state);
+        });
+        Ok(())
     }
 
     /// 判断指定主播是否正在录制。
@@ -322,6 +434,7 @@ impl RecorderManager {
     ) -> Result<()> {
         let output = PathBuf::from(self.state.get_settings().output_dir);
         if !self.archive_ready.load(Ordering::SeqCst) { return Err("请等待录像归档完成。".into()); }
+        if self.tasks_paused() { return Err("任务已全部停止，请先重启任务。".into()); }
         let sources = highlights::validate_sources(&output, paths)?;
         let root = output.canonicalize()?;
         let source = &sources[0];
@@ -366,6 +479,7 @@ impl RecorderManager {
             return Err("Application is shutting down".into());
         }
         let output = PathBuf::from(self.state.get_settings().output_dir);
+        if self.tasks_paused() { return Err("任务已全部停止，请先重启任务。".into()); }
         let directory = path.with_extension("");
         if !directory.canonicalize()?.starts_with(output.canonicalize()?) || !directory.is_dir()
             || directory.file_name() != path.file_stem()
@@ -530,6 +644,7 @@ impl RecorderManager {
         self: &Arc<Self>, username: &str, mut source: Continuation, emitter: Arc<dyn Emitter>,
     ) -> Result<String> {
         if !self.archive_ready.load(Ordering::SeqCst) { return Err("请等待录像归档完成。".into()); }
+        if self.tasks_paused() { return Err("任务已全部停止，请先重启任务。".into()); }
         let settings = self.state.get_settings();
         // Serialize admission with shutdown and duplicate starts.
         let mut sessions = self.sessions.write();
@@ -834,18 +949,14 @@ impl RecorderManager {
     async fn process_completed(
         &self, sources: Vec<PathBuf>, emitter: Arc<dyn Emitter>,
     ) {
-        let state = self.state.clone();
-        let pipeline = state.get_pipeline();
-        if pipeline.nodes.is_empty() { return; }
-        let _ = tokio::task::spawn_blocking(move || {
-            for path in sources {
-                if let Err(error) = highlights::protect_source(&path) {
-                    tracing::error!("Failed to protect highlight source: {error}");
-                    continue;
-                }
-                crate::commands::postprocess_cmd::run_postprocess_for_path(&path, &pipeline, &emitter, &state);
+        if self.state.get_pipeline().nodes.is_empty() { return; }
+        for path in sources {
+            if let Err(error) = highlights::protect_source(&path)
+                .and_then(|()| self.queue_postprocess(path.clone(), emitter.clone(), true))
+            {
+                tracing::warn!("Could not enqueue post-processing for {}: {error}", path.display());
             }
-        }).await;
+        }
     }
 
     /// Rotate only between complete HLS segments, keeping the download history intact.

@@ -61,6 +61,10 @@ pub fn run_postprocess_for_path_inner(
     if already_cancelled {
         state.pp_task_clear_cancel_flag(&path_str);
         state.pp_tasks.write().remove(&path_str);
+        if crate::recording::meta::read_meta(video_path).is_some_and(|m| m.status == "pp_waiting") {
+            crate::recording::meta::set_status(video_path, "finish");
+        }
+        emitter.emit("postprocess-cancelled", &serde_json::json!({ "path": path_str }));
         return;
     }
 
@@ -114,6 +118,8 @@ pub fn run_postprocess_for_path_inner(
             "后处理模块缺失：{}，请检查 modules/ 目录",
             missing.join(", ")
         );
+        crate::recording::meta::set_status(video_path, "pp_error");
+        state.pp_task_clear_cancel_flag(&path_str);
         state.pp_task_finish(&path_str, false);
         emitter.emit(
             "postprocess-done",

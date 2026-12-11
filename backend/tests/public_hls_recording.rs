@@ -144,6 +144,42 @@ async fn records_both_platforms_and_merges_video_with_audio() {
     recorder.migrate_highlight_exports(&emitter);
     assert!(!journal.exists() && !pending_source.exists());
     assert_eq!(std::fs::read(&pending_target).unwrap(), bytes);
+    use stripchat_recorder_lib::postprocess::pipeline::PipelineNode;
+    state.data.write().pipeline.nodes.push(PipelineNode {
+        node_id: "test".into(),
+        module_id: "disabled-test-module".into(),
+        enabled: false,
+        params: Default::default(),
+    });
+    // Queue a task behind the serialized post-processing lock so its waiting
+    // cancellation and subsequent requeue are deterministic.
+    let migrated = migrated.canonicalize().unwrap();
+    let lock = state.pp_lock.lock().unwrap();
+    recorder.queue_postprocess(migrated.clone(), emitter.clone(), false).unwrap();
+    let pausing = {
+        let recorder = recorder.clone();
+        tokio::spawn(async move { recorder.pause_tasks().await })
+    };
+    let key = migrated.to_string_lossy();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.pp_cancel_flags.read().get(key.as_ref())
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    drop(lock);
+    pausing.await.unwrap();
+    assert_eq!(meta::read_meta(&migrated).unwrap().status, "finish");
+    assert!(!state.pp_tasks.read().contains_key(key.as_ref()));
+    assert_eq!(std::fs::read(&migrated).unwrap(), bytes);
+    assert!(recorder.restart_tasks(&emitter).await.unwrap().1.is_empty());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.pp_tasks.read().get(key.as_ref()).is_some_and(|task| task.status == "done") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    state.data.write().pipeline.nodes.clear();
     let url = format!("http://{address}/playlist.m3u8");
     state.data.write().settings.auto_record = false;
     assert!(recorder.start_automatic("alice", &url, None, emitter.clone()).await.is_err());
@@ -186,6 +222,18 @@ async fn records_both_platforms_and_merges_video_with_audio() {
         );
         let output = session.with_extension("mp4");
         if identity.starts_with("chaturbate~") {
+            tokio::time::timeout(Duration::from_secs(30), recorder.pause_tasks())
+                .await.expect("batch cancellation must finalize the capture");
+            assert!(recorder.tasks_paused());
+            assert_eq!(recorder.active_count(), 0);
+            assert!(output.is_file() && !session.exists());
+            assert!(recorder.start_recording_with_emitter(identity, &url, emitter.clone()).await.is_err());
+            let (rooms, errors) = recorder.restart_tasks(&emitter).await.unwrap();
+            assert_eq!(rooms, [identity]);
+            assert!(errors.is_empty());
+            assert!(!recorder.tasks_paused());
+            let renewed = recorder.start_recording_with_emitter(identity, &url, emitter.clone()).await.unwrap();
+            assert_ne!(PathBuf::from(renewed), session);
             tokio::time::timeout(Duration::from_secs(30), recorder.shutdown())
                 .await.expect("desktop shutdown must finalize recordings");
             assert!(recorder.start_recording_with_emitter(

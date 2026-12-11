@@ -136,6 +136,9 @@ pub fn run() {
             // Recordings
             commands::list_recordings,
             commands::list_highlights,
+            commands::tasks_paused,
+            commands::cancel_all_tasks,
+            commands::restart_all_tasks,
             commands::generate_highlights,
             commands::regenerate_show_highlights,
             commands::retry_recording_merge,

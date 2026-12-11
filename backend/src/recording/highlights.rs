@@ -222,6 +222,7 @@ impl Job {
 pub(super) struct Highlights {
     active: Mutex<HashMap<String, Job>>,
     workers: tokio::sync::Semaphore,
+    paused: tokio::sync::watch::Sender<bool>,
     model: Service,
 }
 
@@ -230,6 +231,7 @@ impl Default for Highlights {
         Self {
             active: Mutex::new(HashMap::new()),
             workers: tokio::sync::Semaphore::new(2),
+            paused: tokio::sync::watch::channel(false).0,
             model: Service::default(),
         }
     }
@@ -283,6 +285,57 @@ pub fn validate_sources(output: &Path, paths: Vec<PathBuf>) -> Result<Vec<PathBu
 }
 
 impl Highlights {
+    pub(super) fn paused(&self) -> bool {
+        *self.paused.borrow()
+    }
+
+    pub(super) fn set_paused(&self, paused: bool) {
+        let _admission = self.active.lock();
+        self.paused.send_replace(paused);
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.active.lock().is_empty()
+    }
+
+    pub(super) fn restart_cancelled(
+        &self, output: &Path, emitter: &Arc<dyn Emitter>,
+    ) -> (Vec<Job>, Vec<String>) {
+        let mut jobs = Vec::new();
+        let mut errors = Vec::new();
+        let cancelled = self.list(output).into_iter().filter(|job| job.phase == "cancelled");
+        for mut job in cancelled {
+            if job.id.len() != 64 || !job.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                errors.push("无法重启标识无效的精选任务。".into());
+                continue;
+            }
+            let mut live = self.active.lock();
+            if self.paused() || live.contains_key(&job.id) { continue; }
+            let result = (|| -> Result<()> {
+                let root = output.canonicalize()?;
+                let prepared = job.show_archive.is_some() && job.final_export
+                    && super::show_archive::prepared(&super::show_archive::transaction(&root, &job.id))?.is_some();
+                if !prepared {
+                    for path in &job.sources {
+                        crate::commands::recording_cmd::completed_recording_path(&root, path)?;
+                    }
+                }
+                job.phase = "waiting".into();
+                job.progress = 0;
+                job.detail = None;
+                self.write(&root, &job, emitter)
+            })();
+            match result {
+                Ok(()) => {
+                    live.insert(job.id.clone(), job.clone());
+                    jobs.push(job);
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        (jobs, errors)
+    }
+
     fn work_root(output: &Path) -> PathBuf {
         output.join(WORK_DIRECTORY)
     }
@@ -385,8 +438,10 @@ impl Highlights {
                     job.detail = Some("任务已中断，可重新生成。".into());
                 }
                 if job.output.as_ref().is_some_and(|path| !path.is_file()) {
-                    job.phase = "failed".into();
-                    job.detail = Some("精选视频已移动或删除，可重新生成。".into());
+                    if job.phase != "cancelled" {
+                        job.phase = "failed".into();
+                        job.detail = Some("精选视频已移动或删除，可重新生成。".into());
+                    }
                     job.output = None;
                 }
                 Some(job)
@@ -447,12 +502,13 @@ impl Highlights {
         let root = output.canonicalize()?;
         let id = Self::broadcast_id(session);
         let mut live = self.active.lock();
+        if self.paused() { return Ok(None); }
         if live.contains_key(&id) { return Ok(None); }
         let previous = self.broadcast_job(&root, session);
         let recovery = super::show_archive::prepared(&super::show_archive::transaction(&root, &id))?.is_some();
         let now = chrono::Utc::now().timestamp();
         if previous.as_ref().is_some_and(|job|
-            !force && (job.archive_finalized || job.phase == "failed" && now - job.attempt_at < 300
+            !force && (job.archive_finalized || job.phase == "cancelled" || job.phase == "failed" && now - job.attempt_at < 300
                 || (!final_export && job.sources == sources
                     && matches!(job.phase.as_str(), "done" | "empty"))))
         {
@@ -573,12 +629,13 @@ impl Highlights {
         let digest = Sha256::digest(format!("day:{}/{}", day.room, day.date).as_bytes());
         let id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         let mut live = self.active.lock();
+        if self.paused() { return Ok(None); }
         if live.contains_key(&id) { return Ok(None); }
         let previous = fs::read(Self::manifest(&root, &id)).ok()
             .and_then(|bytes| serde_json::from_slice::<Job>(&bytes).ok());
         let now = chrono::Utc::now().timestamp();
         if !force && previous.as_ref().is_some_and(|job|
-            job.sources == sources && job.previous_highlights == previous_highlights &&
+            job.phase == "cancelled" || job.sources == sources && job.previous_highlights == previous_highlights &&
             (job.phase == "empty" || job.phase == "done" && job.output.as_ref().is_some_and(|p| p.is_file())
                 || job.phase == "failed" && now - job.attempt_at < 300)) {
             return Ok(None);
@@ -610,6 +667,7 @@ impl Highlights {
         let digest = Sha256::digest(show.id.as_bytes());
         let id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         let mut live = self.active.lock();
+        if self.paused() { return Ok(None); }
         if live.contains_key(&id) {
             return Ok(None);
         }
@@ -667,6 +725,7 @@ impl Highlights {
     ) -> Result<Option<Job>> {
         let mut job = Self::make_job(sources);
         let mut live = self.active.lock();
+        if self.paused() { return Ok(None); }
         if live.contains_key(&job.id) { return Ok(None); }
         if live.values().any(|other| other.sources.iter().any(|p| job.sources.contains(p))) {
             return Err("原录像正在生成精选，请稍后重试。".into());
@@ -713,68 +772,75 @@ impl Highlights {
         &self, output: &Path, mut job: Job, seconds: Option<f64>,
         emitter: &Arc<dyn Emitter>, state: Option<&crate::config::settings::AppState>,
     ) {
-        let _permit = self
-            .workers
-            .acquire()
-            .await
-            .expect("highlight worker pool remains open");
+        let mut paused = self.paused.subscribe();
         let work = Self::work_root(output).join(&job.id);
-        let result = async {
-            if work.exists() {
-                fs::remove_dir_all(&work)?;
-            }
-            fs::create_dir_all(&work)?;
-            if let Some(archive) = job.show_archive.clone().filter(|_| job.final_export && !job.archive_finalized) {
-                let root = output.canonicalize()?;
-                let transaction = super::show_archive::transaction(&root, &job.id);
-                let mut prepared = if let Some(state) = super::show_archive::prepared(&transaction)? {
-                    state
+        let result = tokio::select! {
+            biased;
+            _ = paused.wait_for(|value| *value) => None,
+            result = async {
+                let _permit = self.workers.acquire().await
+                    .expect("highlight worker pool remains open");
+                if work.exists() {
+                    fs::remove_dir_all(&work)?;
+                }
+                fs::create_dir_all(&work)?;
+                if let Some(archive) = job.show_archive.clone().filter(|_| job.final_export && !job.archive_finalized) {
+                    let root = output.canonicalize()?;
+                    let transaction = super::show_archive::transaction(&root, &job.id);
+                    let mut prepared = if let Some(state) = super::show_archive::prepared(&transaction)? {
+                        state
+                    } else {
+                        self.update(output, &mut job, "cleanup", 0, emitter);
+                        let prepared = super::show_archive::prepare(&root, &transaction, job.session_id.as_deref()
+                            .ok_or("缺少场次 ID")?, &job.sources).await?;
+                        let merged = transaction.join("whole.mp4");
+                        let result = self.process(output, &work, &mut job, emitter, Some(&merged)).await?;
+                        super::show_archive::stage_highlight(&transaction, prepared, result.as_deref(), job.output.as_deref())?
+                    };
+                    self.update(output, &mut job, "cleanup", 70, emitter);
+                    let finished = super::show_archive::finish(&root, &archive, &job.id, &transaction, &mut prepared, state);
+                    if crate::commands::recording_cmd::completed_recording_path(&root, &archive.recording).is_ok() {
+                        job.recording_output = Some(archive.recording.clone());
+                    }
+                    if prepared.has_highlight
+                        && super::show_archive::published_highlight(&archive, &transaction)
+                    {
+                        job.output = Some(archive.highlight.clone());
+                    }
+                    finished?;
+                    let rooted = archive.room_exports()?;
+                    job.recording_output = Some(rooted.recording.clone());
+                    let highlight = prepared.has_highlight.then(|| rooted.highlight.clone());
+                    job.show_archive = Some(rooted);
+                    job.archive_finalized = true;
+                    job.output = None;
+                    Ok(highlight)
                 } else {
-                    self.update(output, &mut job, "cleanup", 0, emitter);
-                    let prepared = super::show_archive::prepare(&root, &transaction, job.session_id.as_deref()
-                        .ok_or("缺少场次 ID")?, &job.sources).await?;
-                    let merged = transaction.join("whole.mp4");
-                    let result = self.process(output, &work, &mut job, emitter, Some(&merged)).await?;
-                    super::show_archive::stage_highlight(&transaction, prepared, result.as_deref(), job.output.as_deref())?
-                };
-                self.update(output, &mut job, "cleanup", 70, emitter);
-                let finished = super::show_archive::finish(&root, &archive, &job.id, &transaction, &mut prepared, state);
-                if crate::commands::recording_cmd::completed_recording_path(&root, &archive.recording).is_ok() {
-                    job.recording_output = Some(archive.recording.clone());
+                    self.process(output, &work, &mut job, emitter, None).await
                 }
-                if prepared.has_highlight
-                    && super::show_archive::published_highlight(&archive, &transaction)
-                {
-                    job.output = Some(archive.highlight.clone());
-                }
-                finished?;
-                let rooted = archive.room_exports()?;
-                job.recording_output = Some(rooted.recording.clone());
-                let highlight = prepared.has_highlight.then(|| rooted.highlight.clone());
-                job.show_archive = Some(rooted);
-                job.archive_finalized = true;
-                job.output = None;
-                Ok(highlight)
-            } else {
-                self.process(output, &work, &mut job, emitter, None).await
-            }
-        }.await;
-        if result.is_ok()
+            } => Some(result),
+        };
+        if result.as_ref().is_some_and(|value| value.is_ok())
             && let Some(seconds) = seconds
         {
             job.covered_seconds = job.covered_seconds.max(seconds);
             job.covered_parts = job.sources.len();
         }
         match result {
-            Ok(None) => {
+            None => {
+                job.detail = None;
+                let progress = job.progress;
+                self.update(output, &mut job, "cancelled", progress, emitter);
+            }
+            Some(Ok(None)) => {
                 job.output = job.output.take().filter(|path| path.is_file());
                 self.update(output, &mut job, "empty", 100, emitter);
             }
-            Ok(Some(path)) => {
+            Some(Ok(Some(path))) => {
                 job.output = Some(path);
                 self.update(output, &mut job, "done", 100, emitter);
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 job.detail = Some(error.to_string());
                 let progress = job.progress;
                 self.update(output, &mut job, "failed", progress, emitter);
@@ -1823,6 +1889,86 @@ mod tests {
         assert!(manager.enqueue_day(&root, &day, false, &emitter).unwrap().is_none());
         assert!(one.exists() && two.exists() && legacy.exists());
         assert!(validate_sources(&root, vec![export]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pauses_running_and_queued_highlights_and_restarts_each_once() {
+        use axum::{Router, body::Bytes, extract::DefaultBodyLimit, routing::post};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("str-task-control-{}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let fixture = root.join("fixture.mp4");
+        let mut cmd = ffmpeg();
+        cmd.args(["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10", "-f", "lavfi", "-i",
+            "sine=frequency=440", "-t", "2", "-c:v", "libx264", "-c:a", "aac"]).arg(&fixture);
+        checked(cmd, "create task fixture").await.unwrap();
+
+        let scanning = Arc::new(tokio::sync::Notify::new());
+        let allow_response = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route("/pixels", post({
+            let scanning = scanning.clone();
+            let allow_response = allow_response.clone();
+            move |bytes: Bytes| {
+                let scanning = scanning.clone();
+                let allow_response = allow_response.clone();
+                async move {
+                    scanning.notify_one();
+                    if !allow_response.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    axum::Json(vec![Vec::<String>::new(); bytes.len() / FRAME_SIZE])
+                }
+            }
+        })).layer(DefaultBodyLimit::max(FRAME_SIZE * BATCH));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let mut highlights = Highlights::default();
+        highlights.model.mock_endpoint = Some(format!("http://{addr}"));
+        let highlights = Arc::new(highlights);
+        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let held = highlights.workers.acquire().await.unwrap();
+        let mut workers = tokio::task::JoinSet::new();
+        let mut sources = Vec::new();
+        for name in ["first", "second"] {
+            let day = super::super::archive::Day::new(name,
+                chrono::NaiveDate::from_ymd_opt(2026, 10, 17).unwrap()).unwrap();
+            let dir = day.directory(&root);
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("source.mp4");
+            fs::copy(&fixture, &source).unwrap();
+            mark_export_complete(&source, &source);
+            sources.push(source);
+            let job = highlights.enqueue_day(&root, &day, false, &emitter).unwrap().unwrap();
+            let (highlights, root, emitter) = (highlights.clone(), root.clone(), emitter.clone());
+            workers.spawn(async move { highlights.run(&root, job, None, &emitter).await; });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(20), scanning.notified()).await.unwrap();
+        let active = highlights.list(&root);
+        assert_eq!(active.iter().filter(|job| job.phase == "waiting").count(), 1);
+        assert_eq!(active.iter().filter(|job| job.phase == "analysis").count(), 1);
+        highlights.set_paused(true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(worker) = workers.join_next().await { worker.unwrap(); }
+        }).await.unwrap();
+        assert!(highlights.is_idle());
+        assert!(highlights.list(&root).iter().all(|job| job.phase == "cancelled"));
+        assert!(sources.iter().all(|path| path.is_file()));
+        assert!(highlights.restart_cancelled(&root, &emitter).0.is_empty());
+
+        drop(held);
+        allow_response.store(true, Ordering::SeqCst);
+        highlights.set_paused(false);
+        let (jobs, failures) = highlights.restart_cancelled(&root, &emitter);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(jobs.len(), 2);
+        assert!(highlights.restart_cancelled(&root, &emitter).0.is_empty());
+        for job in jobs { highlights.run(&root, job, None, &emitter).await; }
+        assert!(highlights.is_idle());
+        assert!(highlights.list(&root).iter().all(|job| job.phase == "empty"));
+        server.abort();
         fs::remove_dir_all(root).unwrap();
     }
 

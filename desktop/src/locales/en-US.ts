@@ -98,7 +98,7 @@ export default {
 		submitting: "Adding...",
 		done: "Added streamer {name}",
 	},
-	recordings: { "mergingTasks": "Merging video", "generatingHighlights": "Generating highlights", "noActiveTasks": "No active tasks", "activeCount": "{count} active tasks",
+	recordings: { cancelAllTasks: "Cancel all tasks", restartAllTasks: "Restart all tasks", allTasksConfirm: "Recording, highlights, and post-processing will stop. Recording merges finish first to save captured footage.", allTasksPaused: "Tasks are stopped. Restart all tasks to run them again.", "mergingTasks": "Merging video", "generatingHighlights": "Generating highlights", "noActiveTasks": "No active tasks", "activeCount": "{count} active tasks",
 		title: "Recordings",
 		subtitle: {
 			total: "{count} file(s)",
