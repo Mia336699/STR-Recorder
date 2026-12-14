@@ -269,8 +269,11 @@ async fn setup_app(app_handle: tauri::AppHandle) {
 
     // A preview/cache/listener failure must never prevent recordings from starting.
     let previews = match app_handle.path().app_cache_dir() {
-        Ok(cache) => match stripchat_recorder_lib::preview::PreviewManager::new(
-            cache.join("live-preview"), Arc::clone(&app_state), Arc::clone(&emitter),
+        Ok(cache) => match stripchat_recorder_lib::preview::PreviewManager::with_public_sources(
+            cache.join("live-preview"),
+            Arc::clone(&app_state),
+            Arc::clone(&emitter),
+            Some(Arc::clone(&recorder)),
         ).await {
             Ok(previews) => Some(previews),
             Err(error) => { tracing::warn!("Live preview unavailable: {}", error); None }

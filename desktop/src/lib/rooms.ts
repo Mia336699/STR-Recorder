@@ -16,6 +16,13 @@ export function roomIdentity(input: string, platform: RoomPlatform = "stripchat"
   if (!(cb ? /^[a-z0-9_]+$/ : /^[a-z0-9_-]+(?:@xh)?$/).test(name)) return null;
   return cb ? `chaturbate~${name}` : name;
 }
+export function finderRoomIdentity(platform: string, name: string): string | null {
+  const site = platform.toLowerCase();
+  if (site !== "cb" && site !== "sc") return null;
+  // Finder returns a username, so a URL or platform prefix cannot override its site.
+  if (name.includes("://") || name.includes("~")) return null;
+  return roomIdentity(name, site === "cb" ? "chaturbate" : "stripchat");
+}
 export const roomDisplayName = (name: string) => name.replace(/^chaturbate~/, "");
 export const roomPlatform = (name: string) => name.startsWith("chaturbate~") ? "Chaturbate" : "Stripchat";
 export function publicRoomUrl(identity: string): string | null {

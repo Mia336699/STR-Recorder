@@ -549,13 +549,29 @@ impl Highlights {
 
     pub(super) fn clean_completed_archives(&self, output: &Path) {
         let Ok(root) = output.canonicalize() else { return };
-        for job in self.list(&root).into_iter().filter(|job| job.archive_finalized) {
-            let Some(archive) = job.show_archive.filter(|archive| archive.recording.is_file()) else { continue };
-            let result = if archive.in_room_root() {
-                super::show_archive::discard_nested_copies(&root, &archive, &job.id)
-            } else {
-                super::show_archive::remove_local_sidecars(&root, &archive, &job.id)
-            };
+        use super::show_archive::{discard_nested_copies, place_in_room};
+        for mut job in self.list(&root).into_iter().filter(|job| job.archive_finalized) {
+            let Some(archive) = job.show_archive.clone() else { continue };
+            let result = (|| -> Result<()> {
+                if archive.in_room_root() {
+                    return discard_nested_copies(&root, &archive, &job.id);
+                }
+                // An old daily highlight alone does not establish a completed broadcast.
+                if job.recording_output.as_ref() != Some(&archive.recording) {
+                    return Ok(());
+                }
+                let has_highlight = match job.phase.as_str() {
+                    "done" if job.output.as_ref() == Some(&archive.highlight) => true,
+                    "empty" if job.output.is_none() && !archive.highlight.exists() => false,
+                    _ => return Ok(()),
+                };
+                let rooted = place_in_room(&root, &archive, &job.id, has_highlight)?;
+                job.recording_output = Some(rooted.recording.clone());
+                job.output = has_highlight.then(|| rooted.highlight.clone());
+                job.show_archive = Some(rooted.clone());
+                atomic_json(&Self::manifest(&root, &job.id), &job)?;
+                discard_nested_copies(&root, &rooted, &job.id)
+            })();
             if let Err(error) = result {
                 tracing::warn!("Could not clean completed archive {}: {error}", job.id);
             }
@@ -1664,7 +1680,7 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
             let mut manager = Highlights::default();
             manager.model.mock_endpoint = Some(format!("http://{addr}"));
-            let dir = root.join(room).join("2026-12-11");
+            let dir = root.join(room).join(chrono::Local::now().date_naive().to_string());
             fs::create_dir_all(&dir).unwrap();
             let mut sources = Vec::new();
             let mut previous: Option<Timeline> = None;
@@ -1688,6 +1704,15 @@ mod tests {
                 6.0, true, false, &emitter).unwrap().unwrap();
             let archive = job.show_archive.clone().unwrap();
             let rooted = archive.room_exports().unwrap();
+            assert_eq!(archive.directory.parent(), Some(dir.as_path()));
+            fs::write(dir.join(".DS_Store"), b"finder").unwrap();
+            fs::write(archive.directory.join(".DS_Store"), b"finder").unwrap();
+            let next_broadcast = dir.join("next-broadcast");
+            let user_file = dir.join("notes.txt");
+            if hits {
+                fs::create_dir(&next_broadcast).unwrap();
+                fs::write(&user_file, b"keep this").unwrap();
+            }
             let transaction = super::super::show_archive::transaction(&root, &job.id);
             if hits {
                 fs::create_dir_all(&transaction).unwrap();
@@ -1734,6 +1759,17 @@ mod tests {
             assert_eq!(saved.recording_output.as_ref(), Some(&rooted.recording));
             assert_eq!(saved.output.as_ref(), hits.then_some(&rooted.highlight));
             assert!(!archive.directory.exists());
+            if hits {
+                assert!(next_broadcast.is_dir());
+                assert_eq!(fs::read(&user_file).unwrap(), b"keep this");
+                assert!(dir.join(".DS_Store").is_file());
+                fs::remove_dir(&next_broadcast).unwrap();
+                manager.clean_completed_archives(&root);
+                assert!(dir.is_dir(), "user files must prevent cleanup");
+                fs::remove_file(&user_file).unwrap();
+                manager.clean_completed_archives(&root);
+            }
+            assert!(!dir.exists(), "completed date directory must be removed");
             assert_eq!(rooted.highlight.is_file(), hits);
             assert!(sources.iter().all(|p| !p.exists()));
             assert!(!transaction.exists());
@@ -1756,6 +1792,20 @@ mod tests {
             for path in &entries {
                 assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
                 assert!(crate::commands::recording_cmd::completed_recording_path(&root, path).is_ok());
+            }
+            // An older, verified archive may still have both outputs in the date folder.
+            if hits {
+                fs::create_dir_all(&archive.directory).unwrap();
+                fs::rename(&rooted.recording, &archive.recording).unwrap();
+                fs::rename(&rooted.highlight, &archive.highlight).unwrap();
+                let mut legacy = saved.clone();
+                legacy.recording_output = Some(archive.recording.clone());
+                legacy.output = Some(archive.highlight.clone());
+                legacy.show_archive = Some(archive.clone());
+                atomic_json(&Highlights::manifest(&root, &saved.id), &legacy).unwrap();
+                manager.clean_completed_archives(&root);
+                assert!(!dir.exists());
+                assert_eq!(manager.broadcast_job(&root, &show.id).unwrap().output, saved.output);
             }
             // A second startup cleanup must preserve the relocated files and never recreate sidecars.
             manager.clean_completed_archives(&root);

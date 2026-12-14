@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { roomIdentity, publicRoomUrl, matchesRoom, compareRooms } from "../src/lib/rooms.ts";
+import { finderRoomIdentity, roomIdentity, publicRoomUrl, matchesRoom, compareRooms } from "../src/lib/rooms.ts";
 
 test("room identity agrees with backend platform and HTTPS boundaries", () => {
   assert.equal(roomIdentity("https://zh-hans.chaturbate.com/Alice/?x=1"), "chaturbate~alice");
@@ -9,6 +9,14 @@ test("room identity agrees with backend platform and HTTPS boundaries", () => {
   assert.equal(roomIdentity("https://mirror.test/alice/", "stripchat", "mirror.test"), "alice");
   for (const value of ["../alice", "http://stripchat.com/alice", "https://chaturbate.com.evil.test/alice", "https://a@chaturbate.com/alice", "https://chaturbate.com/alice/other", "chaturbate~", "https://stripchat.com:888/alice"]) assert.equal(roomIdentity(value), null, value);
   assert.equal(roomIdentity("bad-name", "chaturbate"), null);
+});
+test("finder results keep same-name rooms on different platforms separate", () => {
+  assert.equal(finderRoomIdentity("cb", "Alice_1"), "chaturbate~alice_1");
+  assert.equal(finderRoomIdentity("sc", "Alice_1"), "alice_1");
+  assert.equal(finderRoomIdentity("c4", "Alice_1"), null);
+  assert.equal(finderRoomIdentity("cb", "bad-name"), null);
+  assert.equal(finderRoomIdentity("cb", "https://stripchat.com/alice"), null);
+  assert.equal(finderRoomIdentity("sc", "chaturbate~alice"), null);
 });
 test("opening a room uses the platform's public homepage and rejects URL-like identities", () => {
   assert.equal(publicRoomUrl("alice-1"), "https://stripchat.com/alice-1");

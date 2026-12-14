@@ -47,8 +47,19 @@ impl PartName {
             stamp: after.map(|previous| local.max(previous + Duration::seconds(1))).unwrap_or(local),
             index: 1,
         };
+        let mut recreated_parent = false;
         loop {
-            if let Some(path) = name.reserve(parent, username)? { return Ok((name, path)); }
+            match name.reserve(parent, username) {
+                Ok(Some(path)) => return Ok((name, path)),
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound && !recreated_parent => {
+                    // A preceding show can remove this empty date directory during reservation.
+                    fs::create_dir_all(parent)?;
+                    recreated_parent = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             // Logical labels advance without sleeping or changing real metadata timestamps.
             name.stamp += Duration::seconds(1);
         }

@@ -6,7 +6,7 @@
     2. 名字查找：输入主播名，通过 camgirlfinder.net 的名字搜索 API 查找主播
 -->
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from "vue";
+import { computed, ref, onMounted, onBeforeUnmount } from "vue";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ImageIcon, Loader2, Search, X } from "@lucide/vue";
@@ -20,6 +20,7 @@ import {
 import { useNotify } from "@/composables/useNotify";
 import { useStreamersStore } from "@/stores/streamers";
 import { call } from "@/lib/api";
+import { finderRoomIdentity, roomDisplayName } from "@/lib/rooms";
 import { useI18n } from "vue-i18n";
 
 const { toast, confirm } = useNotify();
@@ -34,7 +35,7 @@ onMounted(() => {
 // 正在添加中的主播集合，防止重复点击
 const addingSet = ref(new Set<string>());
 
-// 验证状态缓存：username -> "checking" | "exists" | "not_found" | "timeout"
+// 验证状态缓存：平台与用户名组成的房间标识 -> "checking" | "exists" | "not_found" | "timeout"
 const verifyCache = ref(
 	new Map<string, "checking" | "exists" | "not_found" | "timeout">(),
 );
@@ -65,8 +66,16 @@ function retryVerify(username: string) {
 	void verifyStreamer(username);
 }
 
-function verifyAll(usernames: string[]) {
-	for (const u of usernames) verifyStreamer(u);
+type FinderRoom<T> = T & { identity: string | null };
+
+function withRoomIdentity<T extends { platform: string }>(result: T, name: string): FinderRoom<T> {
+	return { ...result, identity: finderRoomIdentity(result.platform, name) };
+}
+
+function verifyAll(results: { identity: string | null }[]) {
+	for (const { identity } of results) {
+		if (identity && !isAdded(identity)) void verifyStreamer(identity);
+	}
 }
 
 async function addToList(username: string) {
@@ -78,8 +87,8 @@ async function addToList(username: string) {
 		return;
 	addingSet.value = new Set(addingSet.value).add(username);
 	try {
-		await streamersStore.addStreamer(username, false);
-		toast(t("finder.card.addedToast", { username }), "success");
+		await streamersStore.addStreamer(username, true);
+		toast(t("finder.card.addedToast", { username: roomDisplayName(username) }), "success");
 	} catch (e) {
 		toast(e instanceof Error ? e.message : String(e), "error");
 	} finally {
@@ -196,15 +205,20 @@ const activeTab = ref<"face" | "name">("name");
 const requests = new AbortController();
 onBeforeUnmount(() => {
 	requests.abort();
-	if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+	faceRequest?.abort();
+	releaseFacePreview();
 });
 const bgMode = ref(false);
 
 // Face search
 const dragOver = ref(false);
-const selectedFile = ref<File | null>(null);
-const previewUrl = ref<string | null>(null);
-const faceResults = ref<Prediction[]>([]);
+type AvatarSource = { type: "avatar"; url: string; name: string; platform: string };
+type FaceSource = AvatarSource | { type: "file"; url: string; file: File };
+
+const faceSource = ref<FaceSource | null>(null);
+const previewUrl = computed(() => faceSource.value?.url ?? null);
+let faceRequest: AbortController | undefined;
+const faceResults = ref<FinderRoom<Prediction>[]>([]);
 const faceJobUrls = ref<JobUrls | null>(null);
 const faceLoading = ref(false);
 const faceError = ref<string | null>(null);
@@ -212,7 +226,7 @@ const faceSearched = ref(false);
 
 // Name search
 const nameQuery = ref("");
-const nameResults = ref<ModelResult[]>([]);
+const nameResults = ref<FinderRoom<ModelResult>[]>([]);
 const nameLoading = ref(false);
 const nameError = ref<string | null>(null);
 const nameSearched = ref(false);
@@ -224,7 +238,7 @@ const CGF_API = "https://api.camgirlfinder.net";
 async function cgfFetch(url: string, init?: RequestInit) {
 	const headers = new Headers(init?.headers);
 	headers.set("User-Agent", "StripchatRecorder/1.0");
-	const res = await fetch(url, { ...init, headers, signal: requests.signal });
+	const res = await fetch(url, { ...init, headers, signal: init?.signal ?? requests.signal });
 	if (!res.ok) {
 		const text = await res.text().catch(() => res.statusText);
 		let msg = text;
@@ -264,6 +278,42 @@ function formatDate(iso: string) {
 
 // ─── Face search ─────────────────────────────────────────────────────────────
 
+function releaseFacePreview() {
+	if (faceSource.value?.type === "file") URL.revokeObjectURL(faceSource.value.url);
+}
+
+function resetFaceResults() {
+	faceResults.value = [];
+	faceError.value = null;
+	faceSearched.value = false;
+	faceJobUrls.value = null;
+}
+
+function replaceFaceSource(source: FaceSource | null) {
+	faceRequest?.abort();
+	faceRequest = undefined;
+	faceLoading.value = false;
+	releaseFacePreview();
+	faceSource.value = source;
+	resetFaceResults();
+}
+
+function searchFromAvatar(model: ModelResult) {
+	const url = model.persons[0]?.urls.faceImage;
+	if (!url) return;
+	const { name, platform } = model;
+	const current = faceSource.value;
+	activeTab.value = "face";
+	if (current?.type === "avatar" && current.url === url && current.name === name
+		&& current.platform === platform && faceLoading.value) return;
+	replaceFaceSource({ type: "avatar", url, name, platform });
+	void doFaceSearch();
+}
+
+function searchByFaceUrl(url: string, signal = requests.signal) {
+	return cgfFetch(`${CGF_API}/search?url=${encodeURIComponent(url)}`, { signal });
+}
+
 function setFile(file: File) {
 	if (faceLoading.value) return;
 	if (!file.type.startsWith("image/")) {
@@ -274,13 +324,7 @@ function setFile(file: File) {
 		faceError.value = t("ui.imageTooLarge");
 		return;
 	}
-	selectedFile.value = file;
-	faceError.value = null;
-	faceResults.value = [];
-	faceSearched.value = false;
-	faceJobUrls.value = null;
-	if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
-	previewUrl.value = URL.createObjectURL(file);
+	replaceFaceSource({ type: "file", url: URL.createObjectURL(file), file });
 }
 
 function onFileInput(e: Event) {
@@ -301,10 +345,9 @@ function onPaste(e: ClipboardEvent) {
 	if (f) setFile(f);
 }
 
-async function pollJob(jobId: string): Promise<Job> {
+async function pollJob(jobId: string, signal = requests.signal): Promise<Job> {
 	for (let i = 0; i < 60; i++) {
 		await new Promise<void>((resolve, reject) => {
-			const signal = requests.signal;
 			if (signal.aborted) {
 				reject(new DOMException("Aborted", "AbortError"));
 				return;
@@ -319,7 +362,7 @@ async function pollJob(jobId: string): Promise<Job> {
 			}, 2000);
 			signal.addEventListener("abort", abort, { once: true });
 		});
-		const res = await cgfFetch(`${CGF_API}/jobs/${jobId}`);
+		const res = await cgfFetch(`${CGF_API}/jobs/${jobId}`, { signal });
 		const job: Job = await res.json();
 		if (
 			job.status === "finished" ||
@@ -333,70 +376,69 @@ async function pollJob(jobId: string): Promise<Job> {
 }
 
 async function doFaceSearch() {
-	if (!selectedFile.value || faceLoading.value) return;
-	const file = selectedFile.value;
+	const source = faceSource.value;
+	if (!source || faceLoading.value) return;
+
+	const request = new AbortController();
+	faceRequest = request;
+	const { signal } = request;
 	faceLoading.value = true;
-	const agreed = await confirm({
-		title: t("ui.faceConfirm"),
-		message: `${file.name}\n\n${t("ui.faceConfirmHint")}`,
-		confirmText: t("ui.faceSend"),
-	});
-	if (!agreed || requests.signal.aborted) {
-		faceLoading.value = false;
-		return;
-	}
-	faceError.value = null;
-	faceResults.value = [];
-	faceJobUrls.value = null;
-	faceSearched.value = false;
+	let started = false;
 
 	try {
-		const form = new FormData();
-		form.append("image", file);
+		let upload: FormData | undefined;
+		if (source.type === "file") {
+			const agreed = await confirm({
+				title: t("ui.faceConfirm"),
+				message: `${source.file.name}\n\n${t("ui.faceConfirmHint")}`,
+				confirmText: t("ui.faceSend"),
+			});
+			if (!agreed || signal.aborted) return;
+			upload = new FormData();
+			upload.append("image", source.file);
+		}
 
-		const res = await cgfFetch(`${CGF_API}/search`, {
-			method: "POST",
-			body: form,
-		});
-		const job: Job = await res.json();
-
+		started = true;
+		resetFaceResults();
+		const res = upload
+			? await cgfFetch(`${CGF_API}/search`, { method: "POST", body: upload, signal })
+			: await searchByFaceUrl(source.url, signal);
+		let job: Job = await res.json();
+		if (signal.aborted) return;
 		faceJobUrls.value = job.urls;
 
-		let finalJob = job;
 		if (job.status === "active") {
-			finalJob = await pollJob(job.id);
-			faceJobUrls.value = finalJob.urls;
+			job = await pollJob(job.id, signal);
+			if (signal.aborted) return;
+			faceJobUrls.value = job.urls;
 		}
 
-		if (finalJob.status === "noface") {
+		if (job.status === "noface") {
 			faceError.value = t("finder.face.noFace");
-		} else if (finalJob.status === "failed") {
-			faceError.value = finalJob.error ?? t("finder.face.searchFailed");
+		} else if (job.status === "failed") {
+			faceError.value = job.error ?? t("finder.face.searchFailed");
 		} else {
-			faceResults.value = finalJob.predictions ?? [];
-			verifyAll(
-				faceResults.value
-					.filter((p) => p.platform === "sc")
-					.map((p) => p.model),
-			);
+			const predictions = job.predictions ?? [];
+			const matches = source.type === "avatar"
+				? predictions.filter((p) => p.platform.toLowerCase() !== source.platform.toLowerCase()
+					|| p.model.trim().toLowerCase() !== source.name.trim().toLowerCase())
+				: predictions;
+			faceResults.value = matches.map((p) => withRoomIdentity(p, p.model));
+			verifyAll(faceResults.value);
 		}
 	} catch (e) {
-		faceError.value = e instanceof Error ? e.message : String(e);
+		if (!signal.aborted) faceError.value = e instanceof Error ? e.message : String(e);
 	} finally {
-		faceLoading.value = false;
-		faceSearched.value = true;
+		if (faceRequest === request && !signal.aborted) {
+			faceRequest = undefined;
+			faceLoading.value = false;
+			if (started) faceSearched.value = true;
+		}
 	}
 }
 
 function clearFace() {
-	if (faceLoading.value) return;
-	selectedFile.value = null;
-	if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
-	previewUrl.value = null;
-	faceResults.value = [];
-	faceError.value = null;
-	faceSearched.value = false;
-	faceJobUrls.value = null;
+	replaceFaceSource(null);
 }
 
 // ─── Name search ─────────────────────────────────────────────────────────────
@@ -413,10 +455,9 @@ async function doNameSearch() {
 		const res = await cgfFetch(
 			`${CGF_API}/models/search?model=${encodeURIComponent(q)}`,
 		);
-		nameResults.value = (await res.json()) as ModelResult[];
-		verifyAll(
-			nameResults.value.filter((m) => m.platform === "sc").map((m) => m.name),
-		);
+		const results = (await res.json()) as ModelResult[];
+		nameResults.value = results.map((m) => withRoomIdentity(m, m.name));
+		verifyAll(nameResults.value);
 	} catch (e) {
 		nameError.value = e instanceof Error ? e.message : String(e);
 	} finally {
@@ -433,7 +474,7 @@ function onNameKeydown(e: KeyboardEvent) {
 
 const dialogOpen = ref(false);
 const dialogModel = ref<ModelResult | null>(null);
-const dialogResults = ref<Prediction[]>([]);
+const dialogResults = ref<FinderRoom<Prediction>[]>([]);
 const dialogLoading = ref(false);
 const dialogError = ref<string | null>(null);
 const dialogFaceImage = ref<string | null>(null);
@@ -454,9 +495,7 @@ async function openSimilarDialog(m: ModelResult) {
 	bgMode.value = false;
 
 	try {
-		const res = await cgfFetch(
-			`${CGF_API}/search?url=${encodeURIComponent(faceUrl)}`,
-		);
+		const res = await searchByFaceUrl(faceUrl);
 		const job: Job = await res.json();
 
 		let finalJob = job;
@@ -469,14 +508,10 @@ async function openSimilarDialog(m: ModelResult) {
 		} else if (finalJob.status === "failed") {
 			dialogError.value = finalJob.error ?? t("finder.face.searchFailed");
 		} else {
-			dialogResults.value = (finalJob.predictions ?? []).filter(
-				(p) => !(p.platform === m.platform && p.model === m.name),
-			);
-			verifyAll(
-				dialogResults.value
-					.filter((p) => p.platform === "sc")
-					.map((p) => p.model),
-			);
+			dialogResults.value = (finalJob.predictions ?? [])
+				.filter((p) => !(p.platform === m.platform && p.model === m.name))
+				.map((p) => withRoomIdentity(p, p.model));
+			verifyAll(dialogResults.value);
 		}
 	} catch (e) {
 		dialogError.value = e instanceof Error ? e.message : String(e);
@@ -563,7 +598,7 @@ async function openSimilarDialog(m: ModelResult) {
 					<img
 						:src="previewUrl"
 						class="max-h-48 max-w-full rounded object-contain"
-						:alt="t('finder.face.dropzone')"
+						:alt="faceSource?.type === 'avatar' ? faceSource.name : t('finder.face.dropzone')"
 					/>
 					<Button
 						variant="outline"
@@ -576,6 +611,10 @@ async function openSimilarDialog(m: ModelResult) {
 					/></Button>
 				</div>
 			</div>
+
+			<p v-if="faceSource?.type === 'avatar'" class="text-sm text-muted-foreground">
+				{{ faceSource.name }} · {{ platformLabel(faceSource.platform) }}
+			</p>
 
 			<!-- Extracted face preview (after search) -->
 			<div
@@ -592,7 +631,7 @@ async function openSimilarDialog(m: ModelResult) {
 
 			<div class="finder-face-submit flex gap-2">
 				<Button
-					:disabled="!selectedFile || faceLoading"
+					:disabled="!faceSource || faceLoading"
 					class="flex-1"
 					@click="doFaceSearch"
 				>
@@ -600,7 +639,7 @@ async function openSimilarDialog(m: ModelResult) {
 						<Loader2 class="w-4 h-4 animate-spin" />
 						{{ t("finder.face.searching") }}
 					</span>
-					<span v-else>{{ t("finder.face.search") }}</span>
+					<span v-else>{{ t(faceError && faceSource?.type === 'avatar' ? "ui.retry" : "finder.face.search") }}</span>
 				</Button>
 			</div>
 
@@ -661,26 +700,26 @@ async function openSimilarDialog(m: ModelResult) {
 							</div>
 							<!-- 录制按钮固定在右下角 -->
 							<div class="flex justify-end mt-auto pt-1">
-								<template v-if="p.platform !== 'sc'">
+								<template v-if="!p.identity">
 									<span class="text-xs text-muted-foreground self-end">{{
-										t("finder.card.scOnly")
+										t("finder.card.unsupportedPlatform")
 									}}</span>
 								</template>
-								<template v-else-if="verifyCache.get(p.model) === 'not_found'">
+								<template v-else-if="verifyCache.get(p.identity) === 'not_found'">
 									<span class="text-xs text-destructive self-end">{{
 										t("finder.card.notFound")
 									}}</span>
 								</template>
-								<template v-else-if="verifyCache.get(p.model) === 'timeout'">
+								<template v-else-if="verifyCache.get(p.identity) === 'timeout'">
 									<Button
 										size="sm"
 										variant="outline"
-										@click="retryVerify(p.model)"
+										@click="retryVerify(p.identity)"
 										>{{ t("ui.retry") }} ·
 										{{ t("finder.card.timeout") }}</Button
 									>
 								</template>
-								<template v-else-if="isAdded(p.model)">
+								<template v-else-if="isAdded(p.identity)">
 									<span class="text-xs text-muted-foreground self-end">{{
 										t("finder.card.added")
 									}}</span>
@@ -690,16 +729,16 @@ async function openSimilarDialog(m: ModelResult) {
 										size="sm"
 										variant="outline"
 										:disabled="
-											addingSet.has(p.model) ||
-											verifyCache.get(p.model) === 'checking'
+											addingSet.has(p.identity) ||
+											verifyCache.get(p.identity) !== 'exists'
 										"
 										class="text-xs h-7 px-2"
-										@click="addToList(p.model)"
+										@click="addToList(p.identity)"
 									>
 										{{
-											addingSet.has(p.model)
+											addingSet.has(p.identity)
 												? t("finder.card.adding")
-												: verifyCache.get(p.model) === "checking"
+												: verifyCache.get(p.identity) === "checking"
 													? t("finder.card.verifying")
 													: t("ui.addToList")
 										}}
@@ -752,13 +791,20 @@ async function openSimilarDialog(m: ModelResult) {
 				<div class="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-3">
 					<article v-for="(m, i) in nameResults" :key="i" class="finder-result">
 						<div class="finder-result-main">
-							<!-- Person face thumbnail (first person) -->
-							<img
+							<button
 								v-if="m.persons[0]?.urls.faceImage"
-								:src="m.persons[0].urls.faceImage"
-								class="w-14 h-14 rounded object-cover shrink-0 border border-border"
-								:alt="m.name"
-							/>
+								type="button"
+								class="w-14 h-14 rounded shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+								:aria-label="t('finder.face.searchAvatar')"
+								:title="t('finder.face.searchAvatar')"
+								@click="searchFromAvatar(m)"
+							>
+								<img
+									:src="m.persons[0].urls.faceImage"
+									class="w-full h-full rounded object-cover border border-border"
+									alt=""
+								/>
+							</button>
 							<div
 								v-else
 								class="w-14 h-14 rounded shrink-0 border border-border bg-muted flex items-center justify-center text-muted-foreground text-xs"
@@ -797,25 +843,25 @@ async function openSimilarDialog(m: ModelResult) {
 								>{{ t("finder.tabs.face") }}</Button
 							>
 							<span
-								v-if="m.platform !== 'sc'"
+								v-if="!m.identity"
 								class="text-xs text-muted-foreground"
-								>{{ t("finder.card.scOnly") }}</span
+								>{{ t("finder.card.unsupportedPlatform") }}</span
 							>
 							<span
-								v-else-if="isAdded(m.name)"
+								v-else-if="isAdded(m.identity)"
 								class="text-xs text-muted-foreground"
 								>{{ t("finder.card.added") }}</span
 							>
 							<span
-								v-else-if="verifyCache.get(m.name) === 'not_found'"
+								v-else-if="verifyCache.get(m.identity) === 'not_found'"
 								class="text-xs text-destructive"
 								>{{ t("finder.card.notFound") }}</span
 							>
 							<Button
-								v-else-if="verifyCache.get(m.name) === 'timeout'"
+								v-else-if="verifyCache.get(m.identity) === 'timeout'"
 								size="sm"
 								variant="outline"
-								@click="retryVerify(m.name)"
+								@click="retryVerify(m.identity)"
 								>{{ t("ui.retry") }}</Button
 							>
 							<Button
@@ -823,13 +869,13 @@ async function openSimilarDialog(m: ModelResult) {
 								size="sm"
 								variant="outline"
 								:disabled="
-									addingSet.has(m.name) || verifyCache.get(m.name) !== 'exists'
+									addingSet.has(m.identity) || verifyCache.get(m.identity) !== 'exists'
 								"
-								@click="addToList(m.name)"
+								@click="addToList(m.identity)"
 								>{{
-									addingSet.has(m.name)
+									addingSet.has(m.identity)
 										? t("finder.card.adding")
-										: verifyCache.get(m.name) === "checking"
+										: verifyCache.get(m.identity) === "checking"
 											? t("finder.card.verifying")
 											: t("ui.addToList")
 								}}</Button
@@ -994,14 +1040,14 @@ async function openSimilarDialog(m: ModelResult) {
 													p.distance.toFixed(3)
 												}}</span>
 											</div>
-											<template v-if="p.platform !== 'sc'">
+											<template v-if="!p.identity">
 												<span
 													class="text-[10px] text-muted-foreground text-center mt-0.5"
-													>{{ t("finder.card.scOnly") }}</span
+													>{{ t("finder.card.unsupportedPlatform") }}</span
 												>
 											</template>
 											<template
-												v-else-if="verifyCache.get(p.model) === 'not_found'"
+												v-else-if="verifyCache.get(p.identity) === 'not_found'"
 											>
 												<span
 													class="text-[10px] text-destructive text-center mt-0.5"
@@ -1009,17 +1055,17 @@ async function openSimilarDialog(m: ModelResult) {
 												>
 											</template>
 											<template
-												v-else-if="verifyCache.get(p.model) === 'timeout'"
+												v-else-if="verifyCache.get(p.identity) === 'timeout'"
 											>
 												<Button
 													size="sm"
 													variant="outline"
-													@click="retryVerify(p.model)"
+													@click="retryVerify(p.identity)"
 													>{{ t("ui.retry") }} ·
 													{{ t("finder.card.timeout") }}</Button
 												>
 											</template>
-											<template v-else-if="isAdded(p.model)">
+											<template v-else-if="isAdded(p.identity)">
 												<span
 													class="text-[10px] text-muted-foreground text-center mt-0.5"
 													>{{ t("finder.card.added") }}</span
@@ -1030,16 +1076,16 @@ async function openSimilarDialog(m: ModelResult) {
 													size="sm"
 													variant="outline"
 													:disabled="
-														addingSet.has(p.model) ||
-														verifyCache.get(p.model) === 'checking'
+														addingSet.has(p.identity) ||
+														verifyCache.get(p.identity) !== 'exists'
 													"
 													class="text-[10px] h-6 px-2 mt-0.5 w-full"
-													@click="addToList(p.model)"
+													@click="addToList(p.identity)"
 												>
 													{{
-														addingSet.has(p.model)
+														addingSet.has(p.identity)
 															? t("finder.card.adding")
-															: verifyCache.get(p.model) === "checking"
+															: verifyCache.get(p.identity) === "checking"
 																? t("finder.card.verifying")
 																: t("ui.addToList")
 													}}

@@ -74,6 +74,9 @@ export default {
 		},
 	},
 	streamerCard: {
+		lastEnd: "Ended {time}",
+		lastEndObserved: "Last observed offline · {time}",
+		lastEndUnknown: "End time unknown",
 		offline: "Offline",
 		recording: "Recording",
 		startRecording: "Record",
@@ -190,6 +193,7 @@ export default {
 			name: "Name Search",
 		},
 		face: {
+			searchAvatar: "Search using this avatar",
 			dropzone: "Click to select an image, or drag & drop / paste here",
 			dropzoneHint: "Max 10MB, supports JPG / PNG / WebP etc.",
 			detectedFace: "Detected face",
@@ -225,7 +229,7 @@ export default {
 			firstSeen: "First: ",
 			lastSeenShort: "Last: ",
 			imageCount: "{count} image(s)",
-			scOnly: "SC only",
+			unsupportedPlatform: "Adding unavailable",
 			notFound: "Streamer not found",
 			timeout: "Verification timeout",
 			added: "Added",

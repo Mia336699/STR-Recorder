@@ -48,6 +48,15 @@ pub struct RecordingSession {
     released: watch::Receiver<bool>,
     reported_offline: Arc<AtomicBool>,
     naming: super::naming::PartName,
+    preview_source: Option<VerifiedLiveSource>,
+    preview_blocked: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedLiveSource {
+    playlist: String,
+    audio_playlist: Option<String>,
+    verified_at: std::time::Instant,
 }
 
 #[derive(Debug)]
@@ -254,6 +263,42 @@ impl RecorderManager {
         self.sessions.read().contains_key(username)
     }
 
+    /// A read-only snapshot with recent media proof, valid only during this capture.
+    pub(crate) fn active_preview_source(&self, username: &str) -> Option<(String, Option<String>)> {
+        let sessions = self.sessions.read();
+        let session = sessions.get(username)?;
+        if session.preview_blocked || session.reported_offline.load(Ordering::SeqCst) {
+            return None;
+        }
+        let source = session.preview_source.as_ref()?;
+        (source.verified_at.elapsed() <= std::time::Duration::from_secs(30))
+            .then(|| (source.playlist.clone(), source.audio_playlist.clone()))
+    }
+
+    pub(crate) fn invalidate_preview_source(&self, username: &str) {
+        if let Some(session) = self.sessions.write().get_mut(username) {
+            session.preview_blocked = true;
+            session.preview_source = None;
+        }
+    }
+
+    fn note_preview_source(&self, username: &str, playlist: &str, audio: &Option<String>) {
+        if let Some(session) = self.sessions.write().get_mut(username)
+            && !session.preview_blocked && !session.reported_offline.load(Ordering::SeqCst)
+        {
+            session.preview_source = Some(VerifiedLiveSource {
+                playlist: playlist.to_owned(),
+                audio_playlist: audio.clone(),
+                verified_at: std::time::Instant::now(),
+            });
+        }
+    }
+
+    pub(crate) fn last_recorded_stream_end(&self, room: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let output = PathBuf::from(self.state.get_settings().output_dir);
+        self.shows.last_confirmed_end(&output, room).ok().flatten()
+    }
+
     pub fn observe_show(self: &Arc<Self>, room: &str, online: Option<bool>, emitter: &Arc<dyn Emitter>) {
         let output = PathBuf::from(self.state.get_settings().output_dir);
         if let Some(online) = online
@@ -349,11 +394,13 @@ impl RecorderManager {
         let output = PathBuf::from(self.state.get_settings().output_dir);
         if self.state.get_settings().auto_highlights {
             for job in self.highlights.recoverable_broadcasts(&output) {
-                if let (Some(archive), Some(session)) = (&job.show_archive, &job.session_id) {
+                if job.phase != "cancelled"
+                    && let (Some(archive), Some(session)) = (&job.show_archive, &job.session_id)
+                {
                     let ready = super::show_archive::transaction(&output, &job.id).join("ready.json").is_file();
                     if ready || job.sources.iter().all(|path| path.is_file()) {
                         if let Err(error) = self.queue_broadcast(&output, &archive.room, session,
-                            job.sources.clone(), job.covered_seconds(), true, false, emitter)
+                            job.sources.clone(), job.covered_seconds(), true, ready, emitter)
                         {
                             tracing::warn!("Could not resume show archive for {}: {error}", archive.room);
                         }
@@ -680,6 +727,8 @@ impl RecorderManager {
             released,
             reported_offline: reported_offline.clone(),
             naming: naming.clone(),
+            preview_source: None,
+            preview_blocked: false,
         };
 
         self.pending_tasks.fetch_add(1, Ordering::SeqCst);
@@ -1032,9 +1081,11 @@ impl RecorderManager {
 
     async fn stop_session(&self, username: &str) -> Result<RecordingSession> {
         let mut session = {
-            let sessions = self.sessions.read();
-            let session = sessions.get(username).cloned()
+            let mut sessions = self.sessions.write();
+            let session = sessions.get_mut(username)
                 .ok_or_else(|| AppError::NotRecording(username.to_string()))?;
+            session.preview_blocked = true;
+            let session = session.clone();
             self.manually_stopping.write().insert(username.to_string());
             session
         };
@@ -1047,12 +1098,13 @@ impl RecorderManager {
     /// 自动停止录制（不标记为手动停止，允许自动重录）。
     /// Automatically stop recording (not marked as manually stopped, allows auto-restart).
     pub async fn stop_recording_auto(self: &Arc<Self>, username: &str) -> Result<()> {
-        let session = self
-            .sessions
-            .read()
-            .get(username)
-            .cloned()
-            .ok_or_else(|| AppError::NotRecording(username.to_string()))?;
+        let session = {
+            let mut sessions = self.sessions.write();
+            let session = sessions.get_mut(username)
+                .ok_or_else(|| AppError::NotRecording(username.to_string()))?;
+            session.preview_blocked = true;
+            session.clone()
+        };
         let _ = session.stop_tx.send(()).await;
         Ok(())
     }
@@ -1179,6 +1231,7 @@ impl RecorderManager {
                                 total_failed += cdn_fail as u64;
                             }
                             if n > 0 {
+                                self.note_preview_source(username, playlist_url, audio_playlist_url);
                                 consecutive_cdn_failures = 0;
                                 retry_count = 0;
                                 total_downloaded += n as u64;

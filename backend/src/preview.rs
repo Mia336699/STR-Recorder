@@ -1,10 +1,15 @@
 //! Ephemeral, independent HLS previews for desktop WebKit. No recording paths or side effects.
-use crate::{config::settings::AppState, core::emitter::{Emitter, EmitterExt}, recording::hls::{get_url_prefix, parse_playlist}, streaming::platform::StreamApi};
+use crate::{
+    config::settings::AppState,
+    core::{emitter::{Emitter, EmitterExt}, error::AppError},
+    recording::{hls::{get_url_prefix, parse_playlist, HlsSegment}, recorder::RecorderManager},
+    streaming::{identity::CB_PREFIX, platform::StreamApi, stripchat::StreamInfo},
+};
 use axum::{Router, body::Body, extract::{Path, State}, http::{HeaderMap, StatusCode, header}, response::{IntoResponse, Response}, routing::get};
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::{collections::{HashMap, HashSet, VecDeque}, future::Future, path::PathBuf, pin::Pin, process::Stdio, sync::{Arc, Weak, atomic::{AtomicBool, Ordering}}, time::Duration};
-use tokio::{io::AsyncWriteExt, sync::{watch, Notify}, task::JoinHandle};
+use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, future::Future, path::PathBuf, pin::Pin, process::Stdio, sync::{Arc, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
+use tokio::{io::AsyncWriteExt, sync::{mpsc, watch, Notify}, task::JoinHandle};
 
 pub type SourceFuture = Pin<Box<dyn Future<Output = Result<(StreamApi, String), SourceError>> + Send>>;
 /// Injectable for deterministic offline integration and native-window tests; never exposed by IPC.
@@ -31,12 +36,46 @@ struct Session {
 struct Sessions { entries: HashMap<String, Arc<Session>>, cancelled: VecDeque<String>, closing: bool }
 pub struct PreviewManager {
     sessions: Mutex<Sessions>, root: PathBuf, port: u16, emitter: Arc<dyn Emitter>, resolver: SourceResolver,
+    stripchat_fallback: Option<SourceResolver>,
     server_stop: watch::Sender<bool>, server_task: Mutex<Option<JoinHandle<()>>>,
 }
+fn lookup_allows_public_source_reuse(error: &AppError) -> bool {
+    match error {
+        AppError::Reqwest(error) => error.is_timeout() || error.is_connect()
+            || error.is_request() && error.status().is_none(),
+        AppError::Other(error) => error.starts_with("broadcasts API 返回 403 (")
+            || error.starts_with("API 返回 403 ("),
+        _ => false,
+    }
+}
+
+fn select_preview_source(
+    info: Result<StreamInfo, AppError>,
+    existing: impl FnOnce() -> Option<(String, Option<String>)>,
+) -> Result<(String, Option<String>), SourceError> {
+    match info {
+        Ok(info) if !info.is_recordable => Err(SourceError::terminal("直播已结束或当前房间不可公开播放")),
+        Ok(info) => info.playlist_url.map(|url| (url, info.audio_playlist_url))
+            .or_else(existing).ok_or_else(|| SourceError::retry("公开房间暂时无法获取直播地址")),
+        Err(AppError::UserNotFound(_) | AppError::StreamOffline(_)) => {
+            Err(SourceError::terminal("直播已结束或当前房间不可公开播放"))
+        }
+        Err(error) => {
+            if lookup_allows_public_source_reuse(&error) && let Some(source) = existing() {
+                return Ok(source);
+            }
+            Err(SourceError::retry("暂时无法获取直播地址"))
+        }
+    }
+}
+
 impl PreviewManager {
-    pub fn public_resolver(state: Arc<AppState>) -> SourceResolver {
+    fn public_resolver(
+        state: Arc<AppState>, recorder: Option<Arc<RecorderManager>>, resolution: u32,
+    ) -> SourceResolver {
         let resolver: SourceResolver = Arc::new(move |username| {
             let state = state.clone();
+            let recorder = recorder.clone();
             Box::pin(async move {
                 if !state.get_streamers().iter().any(|s| s.username == username) {
                     return Err(SourceError::terminal("该主播已被移除"));
@@ -44,20 +83,52 @@ impl PreviewManager {
                 let settings = state.get_settings();
                 let api = StreamApi::new_api_only(settings.api_proxy_url.as_deref(), settings.cdn_proxy_url.as_deref(), settings.sc_mirror_url.as_deref())
                     .map_err(|_| SourceError::retry("无法初始化直播连接"))?
-                    .with_channel(&username).with_mouflon_keys(state.get_mouflon_keys()).with_resolution_selection(480, "lower");
-                let info = api.get_stream_info(&username, true).await.map_err(|_| SourceError::retry("暂时无法获取直播地址"))?;
-                if !info.is_recordable { return Err(SourceError::terminal("直播已结束或当前房间不可公开播放")); }
-                let url = info.playlist_url.ok_or_else(|| SourceError::terminal("当前房间没有可播放的直播源"))?;
-                let api = api.with_audio_playlist(&url, info.audio_playlist_url);
+                    .with_channel(&username).with_mouflon_keys(state.get_mouflon_keys()).with_resolution_selection(resolution, "lower");
+                let info = api.get_stream_info(&username, true).await;
+                if let Some(recorder) = &recorder
+                    && (info.as_ref().is_ok_and(|info| !info.is_recordable)
+                        || matches!(&info, Err(AppError::UserNotFound(_) | AppError::StreamOffline(_))))
+                {
+                    recorder.invalidate_preview_source(&username);
+                }
+                let (url, audio) = select_preview_source(info, || {
+                    if username.starts_with(CB_PREFIX)
+                        || !state.get_streamers().iter().any(|s| s.username == username)
+                    {
+                        return None;
+                    }
+                    let source = recorder.as_ref()?.active_preview_source(&username)?;
+                    tracing::debug!("Preview is using a recently verified recording source for {username}");
+                    Some(source)
+                })?;
+                let api = api.with_audio_playlist(&url, audio);
                 Ok((api, url))
             })
         });
         resolver
     }
     pub async fn new(root: PathBuf, state: Arc<AppState>, emitter: Arc<dyn Emitter>) -> std::io::Result<Arc<Self>> {
-        Self::with_resolver(root, emitter, Self::public_resolver(state)).await
+        Self::with_public_sources(root, state, emitter, None).await
+    }
+    pub async fn with_public_sources(
+        root: PathBuf,
+        state: Arc<AppState>,
+        emitter: Arc<dyn Emitter>,
+        recorder: Option<Arc<RecorderManager>>,
+    ) -> std::io::Result<Arc<Self>> {
+        let resolver = Self::public_resolver(state.clone(), recorder.clone(), 480);
+        let fallback = Self::public_resolver(state, recorder, 360);
+        Self::with_resolvers(root, emitter, resolver, Some(fallback)).await
     }
     pub async fn with_resolver(root: PathBuf, emitter: Arc<dyn Emitter>, resolver: SourceResolver) -> std::io::Result<Arc<Self>> {
+        Self::with_resolvers(root, emitter, resolver, None).await
+    }
+    async fn with_resolvers(
+        root: PathBuf,
+        emitter: Arc<dyn Emitter>,
+        resolver: SourceResolver,
+        stripchat_fallback: Option<SourceResolver>,
+    ) -> std::io::Result<Arc<Self>> {
         if root.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(std::io::Error::other("Preview cache must not be a symbolic link"));
         }
@@ -66,7 +137,7 @@ impl PreviewManager {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let (server_stop, mut stopped) = watch::channel(false);
-        let manager = Arc::new(Self { sessions: Mutex::new(Sessions::default()), root, port, emitter, resolver, server_stop, server_task: Mutex::new(None) });
+        let manager = Arc::new(Self { sessions: Mutex::new(Sessions::default()), root, port, emitter, resolver, stripchat_fallback, server_stop, server_task: Mutex::new(None) });
         let router = Router::new().route("/preview/{token}/{file}", get(media)).with_state(Arc::downgrade(&manager));
         *manager.server_task.lock() = Some(tokio::spawn(async move {
             let _ = axum::serve(listener, router).with_graceful_shutdown(async move { let _ = stopped.changed().await; }).await;
@@ -146,19 +217,25 @@ impl PreviewManager {
             let mut retries = 0;
             loop {
                 if *cancel.borrow() { return Ok(()); }
+                let resolver = if retries > 0 && !session.username.starts_with(CB_PREFIX) {
+                    self.stripchat_fallback.as_ref().unwrap_or(&self.resolver)
+                } else {
+                    &self.resolver
+                };
                 let resolved = tokio::select! {
                     biased; _ = cancel.changed() => return Ok(()),
-                    result = tokio::time::timeout(Duration::from_secs(20), (self.resolver)(session.username.clone())) =>
+                    result = tokio::time::timeout(Duration::from_secs(20), resolver(session.username.clone())) =>
                         result.unwrap_or_else(|_| Err(SourceError::retry("连接直播超时"))),
                 };
                 let result = match resolved {
-                    Ok((api, url)) => self.stream(&session, &api, &url, &mut cancel).await,
+                    Ok((api, url)) => self.stream(&session, Arc::new(api), &url, &mut cancel).await,
                     Err(error) => Err(error),
                 };
                 match result {
                     Ok(()) => return Ok(()),
                     Err(error) if error.terminal || retries == 3 => return Err(error),
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(room = %session.username, reason = %error.message, "Retrying live preview");
                         retries += 1; self.publish(&session, "retrying", Some(format!("连接中断，正在重试（{retries}/3）")));
                         tokio::select! { _ = cancel.changed() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(1 << (retries - 1))) => {} }
                         // A new source may restart timestamps. Remove old segments before re-opening WebKit.
@@ -174,9 +251,20 @@ impl PreviewManager {
         let _ = tokio::fs::remove_dir_all(&session.dir).await;
         session.finished.store(true, Ordering::Release); session.done.notify_waiters();
     }
-    async fn stream(&self, session: &Session, api: &StreamApi, url: &str, cancel: &mut watch::Receiver<bool>) -> Result<(), SourceError> {
+    async fn stream(&self, session: &Session, api: Arc<StreamApi>, url: &str, cancel: &mut watch::Receiver<bool>) -> Result<(), SourceError> {
         let mut child = tokio::process::Command::new(crate::core::runtime::tool("ffmpeg"))
-            .args(["-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_delete_threshold", "1", "-hls_flags", "delete_segments+temp_file+omit_endlist+independent_segments", "-hls_segment_filename"])
+            .args([
+                "-hide_banner", "-loglevel", "error", "-fflags", "+genpts",
+                "-analyzeduration", "1500000", "-probesize", "1048576", "-threads", "1",
+                "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=-2:trunc(min(ih\\,480)/2)*2,fps=25", "-c:v", "libx264",
+                "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                "-threads", "2", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", "96k",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
+                "-hls_delete_threshold", "1", "-hls_flags", "delete_segments+temp_file+omit_endlist+independent_segments",
+                "-hls_segment_filename",
+            ])
             .arg(session.dir.join("seg%09d.ts")).arg(session.dir.join("index.m3u8"))
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true).spawn()
             .map_err(|_| SourceError::terminal("无法启动直播播放器"))?;
@@ -188,15 +276,27 @@ impl PreviewManager {
             String::from_utf8_lossy(&output).into_owned()
         });
         let observing_cancel = cancel.clone();
+        let fed_segments = AtomicUsize::new(0);
+        let status_check = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if let Ok(Err(error)) = tokio::time::timeout(
+                    Duration::from_secs(20), (self.resolver)(session.username.clone()),
+                ).await
+                    && error.terminal
+                {
+                    return Err(error);
+                }
+            }
+        };
         let feeder = async {
+            if !session.username.starts_with(CB_PREFIX) {
+                return feed_stripchat_preview(&api, url, &mut input, &fed_segments).await;
+            }
             let mut downloaded = HashSet::new(); let mut init = Vec::new(); let mut init_url = None;
-            let mut last_progress = tokio::time::Instant::now(); let mut last_status = tokio::time::Instant::now();
+            let mut last_progress = tokio::time::Instant::now();
             loop {
                 if *observing_cancel.borrow() { return Ok(()); }
-                if last_status.elapsed() >= Duration::from_secs(10) {
-                    let _ = (self.resolver)(session.username.clone()).await?;
-                    last_status = tokio::time::Instant::now();
-                }
                 api.prefetch_audio(url).await.map_err(|_| SourceError::retry("直播音轨连接中断"))?;
                 let playlist = api.fetch_playlist(url).await.map_err(|_| SourceError::retry("直播连接中断"))?;
                 let (segments, header) = parse_playlist(&playlist, &get_url_prefix(url), api.mouflon_keys()).map_err(|_| SourceError::terminal("当前直播格式暂不支持预览"))?;
@@ -229,18 +329,20 @@ impl PreviewManager {
                         }
                     };
                     input.write_all(&bytes).await.map_err(|_| SourceError::terminal("当前直播编码无法播放"))?;
+                    fed_segments.fetch_add(1, Ordering::Relaxed);
                     downloaded.insert(segment.sequence); last_progress = tokio::time::Instant::now();
                 }
                 if last_progress.elapsed() > Duration::from_secs(20) { return Err(SourceError::retry("直播长时间没有新画面")); }
-                // Bound each preview cache even when the upstream has huge keyframe intervals.
-                if cache_size(&session.dir) > 64 * 1024 * 1024 { return Err(SourceError::terminal("当前直播缓冲过大，请重新观看")); }
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
         };
         let readiness = async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let (seconds, minimum_segments) = if session.username.starts_with(CB_PREFIX) { (30, 1) } else { (45, 2) };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
             loop {
-                if tokio::fs::read_to_string(session.dir.join("index.m3u8")).await.is_ok_and(|s| s.contains("#EXTINF:")) {
+                if tokio::fs::read_to_string(session.dir.join("index.m3u8")).await
+                    .is_ok_and(|playlist| playlist.matches("#EXTINF:").count() >= minimum_segments)
+                {
                     self.publish(session, "ready", None);
                     return std::future::pending::<()>().await;
                 }
@@ -248,10 +350,27 @@ impl PreviewManager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
+        let cache_guard = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if cache_size(&session.dir) > 64 * 1024 * 1024 {
+                    return Err(SourceError::terminal("当前直播缓冲过大，请重新观看"));
+                }
+            }
+        };
         // Cancellation always reaches the FFmpeg owner; do not drop its supervising future.
         let result = tokio::select! {
-            biased; _ = cancel.changed() => Ok(()), result = feeder => result,
-            _ = readiness => Err(SourceError::retry("直播播放器启动超时")),
+            biased;
+            _ = cancel.changed() => Ok(()),
+            result = status_check => result,
+            result = feeder => result,
+            result = cache_guard => result,
+            _ = readiness => {
+                let count = fed_segments.load(Ordering::Relaxed);
+                tracing::warn!("Preview startup timed out: room={}, segments fed={count}", session.username);
+                let message = if count == 0 { "等待直播分片超时" } else { "直播画面准备超时" };
+                Err(SourceError::retry(message))
+            },
             _ = child.wait() => Err(SourceError::terminal("当前直播编码无法播放")),
         };
         drop(input);
@@ -261,6 +380,118 @@ impl PreviewManager {
         result
     }
 }
+
+struct StripchatPreviewBatch {
+    init: Arc<[u8]>,
+    segments: Vec<HlsSegment>,
+}
+
+async fn feed_stripchat_preview(
+    api: &Arc<StreamApi>,
+    url: &str,
+    input: &mut tokio::process::ChildStdin,
+    fed_segments: &AtomicUsize,
+) -> Result<(), SourceError> {
+    const IN_FLIGHT_BATCHES: usize = 3;
+    let (queue, mut batches) = mpsc::channel::<StripchatPreviewBatch>(1);
+    let producer = async {
+        let prefix = get_url_prefix(url);
+        let mut queued = HashSet::new();
+        let mut init_url = None::<String>;
+        let mut init = Arc::<[u8]>::from([]);
+        loop {
+            if let Ok(playlist) = api.fetch_playlist(url).await {
+                let (segments, header) = parse_playlist(&playlist, &prefix, api.mouflon_keys())
+                    .map_err(|_| SourceError::terminal("当前直播格式暂不支持预览"))?;
+                queued.retain(|sequence| segments.iter().any(|s| s.sequence == *sequence));
+                let header_path = header.as_deref()
+                    .map(|url| url.split('?').next().unwrap_or(url));
+                if header_path != init_url.as_deref() {
+                    init = match header.as_deref() {
+                        Some(url) => match api.download_segment(url).await {
+                            Ok(bytes) => bytes.into(),
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
+                        },
+                        None => Arc::from([]),
+                    };
+                    init_url = header_path.map(str::to_owned);
+                }
+                let pending: Vec<_> = segments.into_iter()
+                    .filter(|segment| queued.insert(segment.sequence))
+                    .collect();
+                for group in pending.chunks(3) {
+                    let batch = StripchatPreviewBatch { init: Arc::clone(&init), segments: group.to_vec() };
+                    if queue.send(batch).await.is_err() { return Ok(()); }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+    };
+    let consumer = async {
+        let mut downloads = tokio::task::JoinSet::new();
+        let mut buffered = BTreeMap::new();
+        let mut submitted = 0;
+        let mut next = 0;
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return Err(SourceError::retry("直播长时间没有新画面")),
+                Some(batch) = batches.recv(), if submitted - next < IN_FLIGHT_BATCHES => {
+                    let api = Arc::clone(api);
+                    let order = submitted;
+                    submitted += 1;
+                    downloads.spawn(async move { (order, fetch_stripchat_preview_batch(&api, batch).await) });
+                }
+                Some(result) = downloads.join_next(), if !downloads.is_empty() => {
+                    let (order, media) = result.map_err(|_| SourceError::retry("直播片段下载失败"))?;
+                    buffered.insert(order, media);
+                    while let Some((init, fragments)) = buffered.remove(&next) {
+                        next += 1;
+                        for fragment in fragments {
+                            input.write_all(&init).await.map_err(|_| SourceError::terminal("当前直播编码无法播放"))?;
+                            input.write_all(&fragment).await.map_err(|_| SourceError::terminal("当前直播编码无法播放"))?;
+                            fed_segments.fetch_add(1, Ordering::Relaxed);
+                            deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tokio::try_join!(producer, consumer).map(|_: ((), ())| ())
+}
+
+async fn fetch_stripchat_preview_batch(
+    api: &Arc<StreamApi>,
+    batch: StripchatPreviewBatch,
+) -> (Arc<[u8]>, Vec<Vec<u8>>) {
+    let mut downloads = tokio::task::JoinSet::new();
+    for (position, segment) in batch.segments.into_iter().enumerate() {
+        let api = Arc::clone(api);
+        downloads.spawn(async move {
+            let bytes = tokio::time::timeout(Duration::from_secs(22), api.download_segment(&segment.url)).await.ok()?.ok()?;
+            (!bytes.is_empty()).then_some((position, bytes))
+        });
+    }
+    let mut media = BTreeMap::new();
+    let mut partial_deadline = None;
+    loop {
+        let next = match partial_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, downloads.join_next()).await.ok().flatten(),
+            None => downloads.join_next().await,
+        };
+        let Some(result) = next else { break; };
+        if let Ok(Some((position, bytes))) = result {
+            media.insert(position, bytes);
+            partial_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(3));
+        }
+    }
+    (batch.init, media.into_values().collect())
+}
+
 fn cache_size(path: &std::path::Path) -> u64 {
     std::fs::read_dir(path).into_iter().flatten().filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
 }
@@ -276,4 +507,84 @@ async fn media(State(manager): State<Weak<PreviewManager>>, Path((token, file)):
     let bytes = match tokio::fs::read(session.dir.join(&file)).await { Ok(b) => b, Err(_) => return StatusCode::NOT_FOUND.into_response() };
     let content_type = if file == "index.m3u8" { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
     ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-store"), (header::ACCESS_CONTROL_ALLOW_ORIGIN, "tauri://localhost")], Body::from(bytes)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const CACHED: &str = "https://media.example.test/recording.m3u8";
+
+    fn public_info(url: Option<&str>) -> StreamInfo {
+        StreamInfo {
+            is_online: true,
+            is_recordable: true,
+            viewers: 0,
+            status: "公开秀".into(),
+            thumbnail_url: None,
+            playlist_url: url.map(str::to_owned),
+            audio_playlist_url: None,
+        }
+    }
+
+    #[test]
+    fn room_lookup_uses_fresh_preview_first_and_recovers_from_403() {
+        let calls = Cell::new(0);
+        let existing = || {
+            calls.set(calls.get() + 1);
+            Some((CACHED.into(), None))
+        };
+        let fresh = "https://media.example.test/480p.m3u8";
+        assert_eq!(select_preview_source(Ok(public_info(Some(fresh))), existing).unwrap().0, fresh);
+        assert_eq!(calls.get(), 0);
+        let refused = || AppError::Other("broadcasts API 返回 403 (room)".into());
+        assert_eq!(select_preview_source(Err(refused()), existing).unwrap().0, CACHED);
+        assert_eq!(select_preview_source(Ok(public_info(None)), existing).unwrap().0, CACHED);
+        assert_eq!(calls.get(), 2);
+        assert!(!select_preview_source(Err(refused()), || None).unwrap_err().terminal);
+        assert!(!select_preview_source(Ok(public_info(None)), || None).unwrap_err().terminal);
+    }
+
+    #[test]
+    fn confirmed_nonpublic_or_unknown_room_never_uses_recording_source() {
+        let unexpected_call = || panic!("A confirmed unavailable room must never reuse its old source");
+        let mut private = public_info(None);
+        private.is_recordable = false;
+        assert!(select_preview_source(Ok(private), unexpected_call).unwrap_err().terminal);
+        assert!(select_preview_source(Err(AppError::UserNotFound("room".into())), unexpected_call).unwrap_err().terminal);
+        assert!(select_preview_source(Err(AppError::StreamOffline("room".into())), unexpected_call).unwrap_err().terminal);
+        assert!(select_preview_source(Err(AppError::Other("API 返回 401 (room)".into())), unexpected_call).is_err());
+    }
+
+    #[tokio::test]
+    async fn reduced_preview_quality_is_used_only_after_a_stripchat_retry() {
+        let root = std::env::temp_dir().join(format!("str-preview-fallback-{}", rand::random::<u64>()));
+        let primary: SourceResolver = Arc::new(|room| Box::pin(async move {
+            if room.starts_with(CB_PREFIX) {
+                Err(SourceError::terminal("Chaturbate unavailable"))
+            } else {
+                Err(SourceError::retry("Stripchat variant unavailable"))
+            }
+        }));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&fallback_calls);
+        let fallback: SourceResolver = Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(SourceError::terminal("Fallback reached")) })
+        });
+        let manager = PreviewManager::with_resolvers(
+            root.clone(), Arc::new(crate::core::emitter::NoopEmitter), primary, Some(fallback),
+        ).await.unwrap();
+        manager.start("room", "00000000-0000-4000-8000-000000000101").unwrap();
+        manager.start("chaturbate~room", "00000000-0000-4000-8000-000000000102").unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while manager.active_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 1);
+        manager.shutdown().await;
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 }

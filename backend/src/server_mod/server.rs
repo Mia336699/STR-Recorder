@@ -212,6 +212,7 @@ async fn list_streamers(AxumState(s): AxumState<ServerState>) -> ApiResult<serde
                 "auto_record": st.auto_record,
 
                 "added_at": st.added_at,
+                "last_stream_ended_at": s.monitor.last_stream_ended_at(&st.username),
                 "is_online": status.as_ref().map(|s| s.is_online).unwrap_or(false),
                 "is_recording": s.recorder.is_recording(&st.username),
                 "is_recordable": status.as_ref().map(|s| s.is_recordable).unwrap_or(false),

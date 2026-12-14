@@ -74,6 +74,9 @@ export default {
 		},
 	},
 	streamerCard: {
+		lastEnd: "下播 {time}",
+		lastEndObserved: "上次检测到下播 · {time}",
+		lastEndUnknown: "下播时间未知",
 		offline: "离线",
 		recording: "录制中",
 		startRecording: "录制",
@@ -190,6 +193,7 @@ export default {
 			name: "名字查找",
 		},
 		face: {
+			searchAvatar: "用该头像进行人脸查找",
 			dropzone: "点击选择图片，或拖拽 / 粘贴图片到此处",
 			dropzoneHint: "最大 10MB，支持 JPG / PNG / WebP 等格式",
 			detectedFace: "已识别到的人脸",
@@ -225,7 +229,7 @@ export default {
 			firstSeen: "首次：",
 			lastSeenShort: "最后：",
 			imageCount: "{count} 张图",
-			scOnly: "仅支持 SC",
+			unsupportedPlatform: "暂不支持添加",
 			notFound: "主播不存在",
 			timeout: "验证超时",
 			added: "已添加",

@@ -542,6 +542,15 @@ button:disabled {
 	font-size: 11px;
 	color: var(--muted-foreground);
 }
+.streamer-meta > :not(.streamer-last-end) {
+	flex-shrink: 0;
+}
+.streamer-last-end {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
 .platform-mark {
 	display: inline-flex;
 	width: 14px;

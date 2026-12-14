@@ -12,9 +12,11 @@ use crate::core::emitter::{Emitter, EmitterExt};
 use crate::recording::recorder::RecorderManager;
 use crate::config::settings::{AppState, StreamerData};
 use crate::streaming::platform::StreamApi;
-use parking_lot::RwLock;
+use chrono::{DateTime, Utc};
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use tokio::sync::mpsc;
 
 /// 主播实时状态（序列化后通过 `status-update` 事件发送给前端）。
@@ -29,6 +31,7 @@ pub struct StreamerStatus {
     /// 直播间状态文字（中文）/ Stream status text (Chinese)
     pub status: String,
     pub thumbnail_url: Option<String>,
+    pub last_stream_ended_at: Option<DateTime<Utc>>,
     /// HLS 播放列表 URL（不序列化，仅供内部使用）/ HLS playlist URL (not serialized, internal use only)
     #[serde(skip)]
     pub playlist_url: Option<String>,
@@ -42,6 +45,55 @@ pub struct StreamerStatus {
     pub playlist_prefers_higher: bool,
 }
 
+struct BroadcastHistory {
+    path: PathBuf,
+    ended_at: HashMap<String, DateTime<Utc>>,
+    observations: HashMap<String, (u64, Option<bool>)>,
+    dirty: bool,
+}
+
+impl BroadcastHistory {
+    fn load(path: PathBuf) -> Self {
+        let ended_at = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::warn!("Could not read broadcast history: {error}");
+                HashMap::new()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => {
+                tracing::warn!("Could not open broadcast history: {error}");
+                HashMap::new()
+            }
+        };
+        Self { path, ended_at, observations: HashMap::new(), dirty: false }
+    }
+
+    fn observe(&mut self, room: &str, poll: u64, presence: Option<bool>, time: DateTime<Utc>) -> bool {
+        let (last_poll, previous) = self.observations.entry(room.to_owned()).or_default();
+        if poll <= *last_poll { return false; }
+        *last_poll = poll;
+        if let Some(online) = presence {
+            if !online && *previous == Some(true) {
+                let end = self.ended_at.entry(room.to_owned()).or_insert(time);
+                *end = (*end).max(time);
+                self.dirty = true;
+            }
+            *previous = Some(online);
+        }
+        self.save();
+        true
+    }
+
+    fn save(&mut self) {
+        if self.dirty {
+            match crate::recording::highlights::atomic_json(&self.path, &self.ended_at) {
+                Ok(()) => self.dirty = false,
+                Err(error) => tracing::warn!("Could not save broadcast history: {error}"),
+            }
+        }
+    }
+}
+
 /// 主播状态监控器，管理轮询循环和自动录制逻辑。
 /// Streamer status monitor managing the polling loop and auto-recording logic.
 pub struct StatusMonitor {
@@ -51,6 +103,8 @@ pub struct StatusMonitor {
     recorder: Arc<RecorderManager>,
     /// 各主播的最新状态缓存 / Latest status cache per streamer
     statuses: RwLock<HashMap<String, StreamerStatus>>,
+    broadcast_history: Mutex<BroadcastHistory>,
+    next_poll: AtomicU64,
     /// 重启轮询循环的通知发送端（发送后立即中断当前 sleep，以新间隔重新开始）
     /// Sender to notify the polling loop to restart (interrupts current sleep, restarts with new interval)
     pub restart_tx: RwLock<Option<mpsc::Sender<()>>>,
@@ -60,10 +114,22 @@ impl StatusMonitor {
     /// 创建新的状态监控器实例。
     /// Create a new status monitor instance.
     pub fn new(state: Arc<AppState>, recorder: Arc<RecorderManager>) -> Arc<Self> {
+        let mut history = BroadcastHistory::load(AppState::config_dir().join("broadcast-history.json"));
+        for streamer in state.get_streamers() {
+            if let Some(time) = recorder.last_recorded_stream_end(&streamer.username)
+                && history.ended_at.get(&streamer.username).is_none_or(|current| *current < time)
+            {
+                history.ended_at.insert(streamer.username, time);
+                history.dirty = true;
+            }
+        }
+        history.save();
         Arc::new(Self {
             state,
             recorder,
             statuses: RwLock::new(HashMap::new()),
+            broadcast_history: Mutex::new(history),
+            next_poll: AtomicU64::new(1),
             restart_tx: RwLock::new(None),
         })
     }
@@ -72,6 +138,10 @@ impl StatusMonitor {
     /// Get the cached status for a specific streamer (returns `None` if not cached).
     pub fn get_status(&self, username: &str) -> Option<StreamerStatus> {
         self.statuses.read().get(username).cloned()
+    }
+
+    pub fn last_stream_ended_at(&self, username: &str) -> Option<DateTime<Utc>> {
+        self.broadcast_history.lock().ended_at.get(username).copied()
     }
 
     /// 获取指定主播缓存的 HLS 播放列表 URL（用于快速开始录制，避免重复 API 请求）。
@@ -290,6 +360,7 @@ impl StatusMonitor {
         auto_record_global: bool,
     ) {
         let username = streamer.username.clone();
+        let poll = self.next_poll.fetch_add(1, Ordering::Relaxed);
 
         let is_recording = self.recorder.is_recording(&username);
         let (was_online, was_recording) = self
@@ -311,6 +382,7 @@ impl StatusMonitor {
                     viewers: 0,
                     status: String::new(),
                     thumbnail_url: None,
+                    last_stream_ended_at: self.last_stream_ended_at(&username),
                     playlist_url: None,
                     audio_playlist_url: None,
                     playlist_resolution: api.preferred_resolution(),
@@ -327,6 +399,11 @@ impl StatusMonitor {
         };
 
         let presence = info.confirmed_presence();
+        let last_stream_ended_at = {
+            let mut history = self.broadcast_history.lock();
+            if !history.observe(&username, poll, presence, Utc::now()) { return; }
+            history.ended_at.get(&username).copied()
+        };
         self.recorder.observe_show(&username, presence, emitter);
 
         let status = StreamerStatus {
@@ -348,6 +425,7 @@ impl StatusMonitor {
             viewers: info.viewers,
             status: info.status.clone(),
             thumbnail_url: info.thumbnail_url.clone(),
+            last_stream_ended_at,
             playlist_url: info.playlist_url.clone(),
             audio_playlist_url: info.audio_playlist_url.clone(),
             playlist_resolution: api.preferred_resolution(),
@@ -384,5 +462,39 @@ impl StatusMonitor {
                 .start_automatic(&username, playlist_url, info.audio_playlist_url.clone(), Arc::clone(emitter))
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_confirmed_online_to_offline_transitions_per_platform() {
+        let dir = std::env::temp_dir().join(format!("str-broadcast-history-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let at = |time| DateTime::from_timestamp(time, 0).unwrap();
+        let mut history = BroadcastHistory::load(path.clone());
+
+        assert!(history.observe("room", 1, Some(false), at(1)));
+        assert!(history.observe("room", 2, Some(true), at(2)));
+        assert!(history.observe("room", 3, None, at(3)));
+        assert!(!history.observe("room", 2, Some(false), at(4)));
+        assert!(history.ended_at.is_empty());
+        assert!(history.observe("room", 4, Some(false), at(5)));
+        assert!(history.observe("room", 5, Some(false), at(8)));
+        assert!(history.observe("chaturbate~room", 6, Some(false), at(9)));
+        assert_eq!(history.ended_at.get("room"), Some(&at(5)));
+        assert!(!history.ended_at.contains_key("chaturbate~room"));
+
+        let mut reopened = BroadcastHistory::load(path);
+        assert_eq!(reopened.ended_at.get("room"), Some(&at(5)));
+        reopened.observe("room", 1, Some(false), at(10));
+        reopened.observe("room", 2, Some(true), at(11));
+        assert_eq!(reopened.ended_at.get("room"), Some(&at(5)));
+        reopened.observe("room", 3, Some(false), at(12));
+        assert_eq!(reopened.ended_at.get("room"), Some(&at(12)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

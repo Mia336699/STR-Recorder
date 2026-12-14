@@ -128,7 +128,7 @@ export const zhUI = {
 	external: "系统播放器",
 	gapHint: "本段与前段间隔 {seconds} 秒，按实际时间保留缺口。",
 	sourceHint:
-		"名称与人脸结果来自 camgirlfinder.net，添加前会验证房间；当前查找结果仅支持 Stripchat。",
+		"名称与人脸结果来自 camgirlfinder.net。可直接添加 Stripchat 和 Chaturbate 的主播，添加前会验证房间。",
 	faceConfirm: "确认发送图片？",
 	faceConfirmHint:
 		"图片会发送到第三方 camgirlfinder.net 进行匹配。相似结果不代表身份确认。",
@@ -300,7 +300,7 @@ export const enUI: typeof zhUI = {
 	gapHint:
 		"There is a {seconds}-second gap before this segment. The real time gap is preserved.",
 	sourceHint:
-		"Name and face results come from camgirlfinder.net. Rooms are verified before adding. Discovery currently supports Stripchat only.",
+		"Name and face results come from camgirlfinder.net. Stripchat and Chaturbate rooms are verified before adding.",
 	faceConfirm: "Send this image?",
 	faceConfirmHint:
 		"The image will be sent to camgirlfinder.net for matching. Similar results do not confirm identity.",

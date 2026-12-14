@@ -29,6 +29,7 @@ export interface StreamerEntry {
 	/** 直播间状态文字（如"公开秀"）/ Stream status text (e.g. "公开秀") */
 	status: string;
 	thumbnail_url: string | null;
+	last_stream_ended_at?: string | null;
 }
 
 /** 状态更新事件载荷 / Status update event payload */
@@ -40,6 +41,7 @@ export interface StatusUpdatePayload {
 	viewers: number;
 	status: string;
 	thumbnail_url: string | null;
+	last_stream_ended_at?: string | null;
 }
 
 export const useStreamersStore = defineStore("streamers", () => {
@@ -188,6 +190,9 @@ export const useStreamersStore = defineStore("streamers", () => {
 						is_recordable: isStopping ? s.is_recordable : p.is_recordable,
 						viewers: p.viewers,
 						status: p.status,
+						...(p.last_stream_ended_at && (!s.last_stream_ended_at ||
+							Date.parse(p.last_stream_ended_at) > Date.parse(s.last_stream_ended_at))
+							? { last_stream_ended_at: p.last_stream_ended_at } : {}),
 						// 仅在有新缩略图时更新，避免清空已有缩略图
 						// Only update thumbnail if a new one is provided
 						...(p.thumbnail_url ? { thumbnail_url: p.thumbnail_url } : {}),

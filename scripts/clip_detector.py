@@ -4,6 +4,7 @@ import ast
 import json
 import sys
 import threading
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -151,14 +152,26 @@ class Detector:
     def __init__(self, directory):
         options = ort.SessionOptions()
         options.intra_op_num_threads = 4
-        self.session = ort.InferenceSession(
-            str(directory / "det_v2_big_640.onnx"), options,
-            providers=["CPUExecutionProvider"],
-        )
-        model_input, = self.session.get_inputs()
-        if model_input.type != "tensor(float)" or model_input.shape != [1, 3, SIDE, SIDE]:
-            raise ValueError("Unexpected Nevermore input format")
-        self.input_name = model_input.name
+        model_path = str(directory / "det_v2_big_640.onnx")
+        cpu_providers = ["CPUExecutionProvider"]
+        if sys.platform == "darwin" and "CoreMLExecutionProvider" in ort.get_available_providers():
+            try:
+                # The recorder expects the first line on stdout to be its readiness message.
+                with redirect_stdout(sys.stderr):
+                    self.start_session(model_path, options, [
+                        ("CoreMLExecutionProvider", {
+                            "ModelFormat": "MLProgram",
+                            "MLComputeUnits": "ALL",
+                            "RequireStaticInputShapes": "1",
+                        }),
+                        *cpu_providers,
+                    ])
+            except Exception as error:
+                print(f"Core ML startup failed, falling back to CPU: {error}", file=sys.stderr)
+                self.start_session(model_path, options, cpu_providers)
+        else:
+            self.start_session(model_path, options, cpu_providers)
+
         names = ast.literal_eval(self.session.get_modelmeta().custom_metadata_map["names"])
         self.indices = {
             label: sorted(index + 4 for index, name in names.items() if name in classes)
@@ -166,7 +179,14 @@ class Detector:
         }
         if any(len(self.indices[label]) != len(classes) for label, classes in TARGET_CLASSES.items()):
             raise ValueError("Missing Nevermore body classes")
-        self.predict(np.zeros((1, SIDE, SIDE, 3), dtype=np.uint8))
+
+    def start_session(self, model_path, options, providers):
+        self.session = ort.InferenceSession(model_path, options, providers=providers)
+        model_input, = self.session.get_inputs()
+        if model_input.type != "tensor(float)" or model_input.shape != [1, 3, SIDE, SIDE]:
+            raise ValueError("Unexpected Nevermore input format")
+        self.input_name = model_input.name
+        self.infer(np.zeros((SIDE, SIDE, 3), dtype=np.uint8))
 
     def infer(self, frame):
         tensor = np.ascontiguousarray(

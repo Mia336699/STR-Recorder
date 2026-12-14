@@ -289,11 +289,46 @@ pub(crate) fn has_root_copy(video: &Path) -> bool {
     same_file(video, &room.join(name))
 }
 
-pub(super) fn discard_nested_copies(root: &Path, archive: &ShowArchive, id: &str) -> Result<()> {
-    archive.verify(root, id)?;
-    if !archive.in_room_root() || !archive.directory.is_dir() {
+/// Remove an empty working directory, allowing only Finder's regular metadata
+/// file. A final non-recursive remove keeps new captures and user files safe.
+fn remove_finished_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_dir() || path.canonicalize()? != path => return Ok(()),
+        Ok(_) => {}
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut entries = fs::read_dir(path)?;
+    let Some(entry) = entries.next().transpose()? else { return Ok(()) };
+    if entry.file_name() != ".DS_Store" || !entry.file_type()?.is_file()
+        || entries.next().transpose()?.is_some()
+    {
         return Ok(());
     }
+    match fs::remove_file(entry.path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn discard_nested_copies(root: &Path, archive: &ShowArchive, id: &str) -> Result<()> {
+    archive.verify(root, id)?;
+    if !archive.in_room_root() {
+        return Ok(());
+    }
+    crate::commands::recording_cmd::completed_recording_path(root, &archive.recording)?;
     for target in [&archive.recording, &archive.highlight] {
         let local = archive
             .directory
@@ -302,13 +337,9 @@ pub(super) fn discard_nested_copies(root: &Path, archive: &ShowArchive, id: &str
             fs::remove_file(local)?;
         }
     }
-    // A folder containing anything else is left intact.
-    if fs::remove_dir(&archive.directory).is_ok()
-        && let Some(day) = archive.directory.parent()
-    {
-        let _ = fs::remove_dir(day);
-    }
-    Ok(())
+    remove_finished_directory(&archive.directory)?;
+    let day = archive.directory.parent().ok_or("缺少日期目录")?;
+    remove_finished_directory(day)
 }
 
 pub(super) fn transaction(root: &Path, id: &str) -> PathBuf {
@@ -806,6 +837,38 @@ fn archive_paths_never_replace_unknown_videos() {
     assert!(publish_preview(&staged, &first.highlight).is_err());
     assert!(publish(&staged, &first.highlight, None).is_err());
     assert_eq!(fs::read(first.highlight).unwrap(), b"external");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn same_day_archives_only_remove_date_after_both_finish() {
+    let root = std::env::temp_dir()
+        .canonicalize().unwrap()
+        .join(format!("str-archive-same-day-{}", rand::random::<u64>()));
+    let stamp = "2026-12-14T12:00:00+08:00-example";
+    let first = ShowArchive::reserve(&root, "room", stamp, "first").unwrap();
+    let second = ShowArchive::reserve(&root, "room", stamp, "second").unwrap();
+    let day = first.directory.parent().unwrap();
+    assert_eq!(second.directory.parent(), Some(day));
+    fs::write(day.join(".DS_Store"), b"finder").unwrap();
+
+    // This fixture tests directory and collision handling. Media decode is
+    // covered by the end-to-end recording archive test.
+    for archive in [&first, &second] {
+        fs::write(&archive.recording, b"complete recording").unwrap();
+        meta::ensure_meta(&archive.recording, &archive.started_at);
+        meta::set_status(&archive.recording, "finish");
+    }
+    let first_root = place_in_room(&root, &first, "first", false).unwrap();
+    discard_nested_copies(&root, &first_root, "first").unwrap();
+    assert!(day.is_dir() && second.recording.is_file());
+
+    let second_root = place_in_room(&root, &second, "second", false).unwrap();
+    discard_nested_copies(&root, &second_root, "second").unwrap();
+    assert!(!day.exists());
+    assert_ne!(first_root.recording, second_root.recording);
+    assert!(first_root.recording.is_file() && second_root.recording.is_file());
     fs::remove_dir_all(root).unwrap();
 }
 

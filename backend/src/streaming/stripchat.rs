@@ -255,7 +255,8 @@ impl StripchatApi {
                     .get(url)
                     .header("Referer", REFERER)
                     .send()
-                    .await?);
+                    .await?
+                    .error_for_status()?);
             }
         };
 

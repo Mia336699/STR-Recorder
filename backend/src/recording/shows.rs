@@ -231,6 +231,14 @@ impl Shows {
             .and_then(super::archive::local_date))
     }
 
+    pub(super) fn last_confirmed_end(&self, output: &Path, room: &str) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        self.update(output, room, |shows| {
+            let last = shows.iter().filter_map(|show| show.offline_since).max()
+                .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0));
+            (last, false)
+        })
+    }
+
     pub fn list(&self, output: &Path, room: &str) -> Result<Vec<Show>> {
         self.update(output, room, |shows| (shows.clone(), false))
     }

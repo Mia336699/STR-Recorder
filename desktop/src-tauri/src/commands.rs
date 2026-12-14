@@ -51,6 +51,7 @@ pub async fn list_streamers(state: State<'_, DesktopState>) -> CmdResult<serde_j
                 "auto_record": s.auto_record,
 
                 "added_at": s.added_at,
+                "last_stream_ended_at": state.monitor.last_stream_ended_at(&s.username),
                 "is_online": status.as_ref().map(|st| st.is_online).unwrap_or(false),
                 "is_recording": state.recorder.is_recording(&s.username),
                 "is_recordable": status.as_ref().map(|st| st.is_recordable).unwrap_or(false),
