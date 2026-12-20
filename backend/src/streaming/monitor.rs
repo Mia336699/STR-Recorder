@@ -192,6 +192,9 @@ impl StatusMonitor {
     ) {
         self.poll_all_with_emitter(&emitter).await;
 
+        let mut archive_check = tokio::time::interval(tokio::time::Duration::from_secs(60));
+        archive_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        archive_check.tick().await;
         loop {
             let poll_interval =
                 tokio::time::Duration::from_secs(self.state.get_settings().poll_interval_secs);
@@ -203,6 +206,12 @@ impl StatusMonitor {
                     tracing::info!("Monitor: poll interval changed, restarting timer");
                     continue;
                 }
+                _ = async {
+                    loop {
+                        archive_check.tick().await;
+                        self.recorder.refresh_archive_days(&emitter);
+                    }
+                } => {}
                 _ = tokio::time::sleep(poll_interval) => {
                     self.poll_all_with_emitter(&emitter).await;
                 }

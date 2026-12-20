@@ -257,6 +257,7 @@ fn part_timeline(dir: &Path) -> Option<Timeline> {
 }
 
 impl Show {
+    #[cfg(test)]
     pub fn all_parts_ready(&self, sources: &[PathBuf]) -> bool {
         self.sealed && sources.len() == self.parts.len() && !sources.is_empty()
             && self.parts.iter().zip(sources).enumerate().all(|(index, (dir, path))| {
@@ -273,42 +274,13 @@ impl Show {
         false
     }
 
+    #[cfg(test)]
     pub fn offline_checkpoint(&self) -> Option<usize> {
         self.offline_checkpoint
             .or_else(|| (self.offline_since.is_some() || self.sealed).then_some(self.parts.len()))
     }
 
-    /// A part still on disk is pending recovery or merge. Keep chronological
-    /// order even if a later merge finishes first.
-    pub fn available(&self, output: &Path, limit: usize) -> (Vec<PathBuf>, f64, bool) {
-        let mut ready = Vec::new();
-        let mut seconds = 0.0;
-        for dir in self.parts.iter().take(limit) {
-            let Some(path) = merged_part(dir) else {
-                if dir.is_dir() {
-                    return (ready, seconds, false);
-                }
-                continue;
-            };
-            let Ok(path) = crate::commands::recording_cmd::completed_recording_path(output, &path)
-            else {
-                return (ready, seconds, false);
-            };
-            let Some(timeline) = Timeline::from_video(&path) else {
-                return (ready, seconds, false);
-            };
-            let duration = if timeline.seconds > 0.0 {
-                timeline.seconds
-            } else {
-                super::meta::read_meta(&path)
-                    .and_then(|meta| meta.video_duration_secs)
-                    .unwrap_or(0) as f64
-            };
-            seconds += duration;
-            ready.push(path);
-        }
-        (ready, seconds, true)
-    }
+
 }
 
 #[cfg(test)]

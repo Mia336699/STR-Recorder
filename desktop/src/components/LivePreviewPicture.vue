@@ -7,6 +7,7 @@ import { livePreviews as previews } from "@/composables/useLivePreviews";
 import { expandedWindowPin } from "@/composables/useExpandedWindowPin";
 import { useNotify } from "@/composables/useNotify";
 const props = defineProps<{ username: string; playable: boolean; thumbnail?: string | null }>();
+const emit = defineEmits<{ "watch-in-app": [] }>();
 const { t } = useI18n();
 const { toast } = useNotify();
 const { pinned, pending, setPinned } = expandedWindowPin;
@@ -141,11 +142,14 @@ onBeforeUnmount(() => {
         <Play class="size-8 text-white fill-white/20" /><span class="absolute bottom-2 text-xs text-white">{{ t('livePreview.open') }}</span>
       </div>
       <div v-if="entry && (entry.state !== 'ready' || !playing || buffering)" class="absolute inset-0 flex items-center justify-center bg-black/55 text-white text-xs p-4 text-center pointer-events-none" role="status">
-        {{ entry.state === 'error' ? (entry.message || t('livePreview.error')) : entry.state === 'retrying' ? t('livePreview.retrying') : buffering || entry.state === 'ready' ? t('livePreview.buffering') : t('livePreview.connecting') }}
+        {{ entry.state === 'error' ? (entry.message || t('livePreview.error')) : entry.state === 'retrying' ? (entry.message || t('livePreview.retrying')) : buffering || entry.state === 'ready' ? t('livePreview.buffering') : t('livePreview.connecting') }}
       </div>
       <button v-if="!expanded" type="button" class="absolute inset-0 z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
         :disabled="!playable && !entry" :aria-label="`${displayName} · ${entry && entry.state !== 'error' ? t('livePreview.close') : t('livePreview.open')}`"
         :aria-pressed="!!entry && entry.state !== 'error'" @click.stop="toggle" />
+      <button v-if="entry?.state === 'error' && !expanded" type="button"
+        class="absolute right-2 bottom-2 z-20 rounded bg-black/80 px-2 py-1 text-xs text-white focus-visible:ring-2 focus-visible:ring-white"
+        @click.stop="emit('watch-in-app')">{{ t('streamerCard.watchInApp') }}</button>
       <template v-if="entry && entry.state !== 'error'">
         <span class="absolute top-2 left-2 bg-black/60 text-white text-[10px] rounded px-1.5 py-0.5 pointer-events-none">{{ t('livePreview.live') }}</span>
         <div class="absolute right-2 bottom-2 z-20 flex gap-1" @click.stop>

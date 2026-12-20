@@ -475,16 +475,6 @@ impl Highlights {
         }
     }
 
-    pub(super) fn legacy_days(&self, output: &Path) -> std::collections::HashSet<super::archive::Day> {
-        let Ok(root) = output.canonicalize() else { return Default::default() };
-        self.list(&root).into_iter().filter(|job| job.day.is_none() && job.show_archive.is_none() && job.output.is_some())
-            .filter_map(|job| Self::legacy_day(&root, &job)).collect()
-    }
-
-    fn legacy_day(root: &Path, job: &Job) -> Option<super::archive::Day> {
-        super::archive::known_day(root, job.sources.first()?, job.session_id.as_deref())
-    }
-
     pub(super) fn broadcast_job(&self, output: &Path, session: &str) -> Option<Job> {
         let id = Self::broadcast_id(session);
         let bytes = fs::read(Self::manifest(output, &id)).ok()?;
@@ -498,6 +488,14 @@ impl Highlights {
     pub(super) fn enqueue_broadcast(
         &self, output: &Path, room: &str, session: &str, sources: Vec<PathBuf>,
         seconds: f64, final_export: bool, force: bool, emitter: &Arc<dyn Emitter>,
+    ) -> Result<Option<Job>> {
+        self.enqueue_archive(output, room, session, sources, seconds, final_export, force, None, emitter)
+    }
+
+    pub(super) fn enqueue_archive(
+        &self, output: &Path, room: &str, session: &str, sources: Vec<PathBuf>,
+        seconds: f64, final_export: bool, force: bool, day: Option<&super::archive::Day>,
+        emitter: &Arc<dyn Emitter>,
     ) -> Result<Option<Job>> {
         let root = output.canonicalize()?;
         let id = Self::broadcast_id(session);
@@ -532,9 +530,15 @@ impl Highlights {
             return Ok(None);
         }
         if job.show_archive.is_none() {
-            job.show_archive = Some(super::show_archive::ShowArchive::reserve(&root, room, session, &id)?);
+            job.show_archive = Some(if let Some(day) = day {
+                let started = super::meta::read_meta(&job.sources[0]).ok_or("缺少录像开始时间")?.started_at;
+                super::show_archive::ShowArchive::reserve_day(&root, day, &id, &started)?
+            } else {
+                super::show_archive::ShowArchive::reserve(&root, room, session, &id)?
+            });
         }
         job.id = id;
+        if let Some(day) = day { job.day = Some(day.clone()); }
         job.session_id = Some(session.into());
         job.phase = "waiting".into();
         job.progress = 0;
@@ -583,6 +587,66 @@ impl Highlights {
             && job.final_export && !job.archive_finalized).collect()
     }
 
+    pub(super) fn remove_duplicate_archive_inputs(&self, root: &Path, day: &super::archive::Day, sources: &mut Vec<PathBuf>) {
+        let mut redundant = Vec::new();
+        for job in self.list(root).into_iter().filter(|job| job.day.is_none()) {
+            let Some(archive) = job.show_archive else { continue };
+            if archive.directory.parent() != Some(day.directory(root).as_path()) || job.sources.is_empty() {
+                continue;
+            }
+            if !job.archive_finalized && job.sources.iter().any(|source| !source.is_file())
+                && super::show_archive::transaction(root, &job.id).join("ready.json").is_file()
+            {
+                // Let the earlier transaction finish retiring its inputs before combining its export.
+                sources.clear();
+                return;
+            }
+            if job.sources.iter().all(|source| sources.contains(source))
+                && let Ok(exports) = archive.room_exports()
+            {
+                redundant.push(exports.recording);
+            }
+        }
+        sources.retain(|path| !redundant.contains(path));
+    }
+
+    fn replaced_day_outputs(&self, root: &Path, day: &super::archive::Day, sources: &[PathBuf]) -> Vec<PathBuf> {
+        let directory = day.directory(root);
+        let mut outputs = Vec::new();
+        for job in self.list(root) {
+            let Some(archive) = &job.show_archive else {
+                if job.output.as_ref() == Some(&day.export(root))
+                    && !job.sources.is_empty() && job.sources.iter().all(|source| sources.contains(source))
+                {
+                    outputs.extend(job.output);
+                }
+                continue;
+            };
+            if job.day.is_some() || archive.directory.parent() != Some(directory.as_path()) {
+                continue;
+            }
+            let covered = !job.sources.is_empty() && job.sources.iter().all(|source| sources.contains(source));
+            if !covered { continue; }
+            if job.output.as_ref() == Some(&archive.highlight) {
+                outputs.push(archive.highlight.clone());
+                outputs.extend(super::show_archive::legacy_slot_markers(archive, &job.id));
+            }
+            let transaction = super::show_archive::transaction(root, &job.id);
+            if super::show_archive::linked_recording(archive, &transaction) {
+                outputs.push(archive.recording.clone());
+            }
+        }
+        outputs.sort();
+        outputs.dedup();
+        outputs
+    }
+
+    #[cfg(test)]
+    fn legacy_day(root: &Path, job: &Job) -> Option<super::archive::Day> {
+        super::archive::known_day(root, job.sources.first()?, job.session_id.as_deref())
+    }
+
+    #[cfg(test)]
     pub(super) fn enqueue_day(
         &self, output: &Path, day: &super::archive::Day, force: bool, emitter: &Arc<dyn Emitter>,
     ) -> Result<Option<Job>> {
@@ -807,8 +871,9 @@ impl Highlights {
                         state
                     } else {
                         self.update(output, &mut job, "cleanup", 0, emitter);
+                        let replaced = job.day.as_ref().map(|day| self.replaced_day_outputs(&root, day, &job.sources)).unwrap_or_default();
                         let prepared = super::show_archive::prepare(&root, &transaction, job.session_id.as_deref()
-                            .ok_or("缺少场次 ID")?, &job.sources).await?;
+                            .ok_or("缺少场次 ID")?, &job.sources, job.day.as_ref(), &replaced).await?;
                         let merged = transaction.join("whole.mp4");
                         let result = self.process(output, &work, &mut job, emitter, Some(&merged)).await?;
                         super::show_archive::stage_highlight(&transaction, prepared, result.as_deref(), job.output.as_deref())?
@@ -1318,7 +1383,7 @@ impl Media {
         })
     }
 
-    fn follows(&self, previous: &Self) -> bool {
+    pub(super) fn follows(&self, previous: &Self) -> bool {
         match (&self.timeline, &previous.timeline) {
             (Some(now), Some(prev)) => now.session == prev.session && now.part == prev.part + 1,
             _ => false,
@@ -1885,6 +1950,89 @@ mod tests {
                 checked(decode, "decode after deletion").await.unwrap();
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_day_merges_parts_in_actual_start_order_and_clears_the_date_directory() {
+        use axum::{Router, body::Bytes, extract::DefaultBodyLimit, routing::post};
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("str-daily-archive-{}", rand::random::<u64>()));
+        let date = "2026-12-13".parse().unwrap();
+        let day = super::super::archive::Day::new("hiroryota", date).unwrap();
+        let day_dir = day.directory(&root);
+        fs::create_dir_all(&day_dir).unwrap();
+        let early = day_dir.join("z-early.mp4");
+        let late = day_dir.join("a-late.mp4");
+        for (path, color, start) in [
+            (&early, "red", "2026-12-13T13:00:00Z"),
+            (&late, "blue", "2026-12-13T17:00:00Z"),
+        ] {
+            let mut synth = ffmpeg();
+            synth.args(["-f", "lavfi", "-i", &format!("color={color}:size=96x64:rate=10"),
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "3",
+                "-c:v", "libx264", "-c:a", "aac"]).arg(path);
+            checked(synth, "generate daily source").await.unwrap();
+            crate::recording::meta::ensure_meta(path, start);
+            mark_export_complete(path, path);
+        }
+        let pending = day_dir.join("hiroryota_20261214_030000_part01");
+        fs::create_dir(&pending).unwrap();
+        assert!(super::super::archive::daily_sources(&root, &day).unwrap().is_empty());
+        fs::remove_dir(pending).unwrap();
+        let sources = super::super::archive::daily_sources(&root, &day).unwrap();
+        assert_eq!(sources, vec![early.clone(), late.clone()]);
+        let app = Router::new().route("/pixels", post(|bytes: Bytes| async move {
+            axum::Json(vec![vec!["breasts"]; bytes.len() / FRAME_SIZE])
+        })).layer(DefaultBodyLimit::max(FRAME_SIZE * BATCH));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut manager = Highlights::default();
+        manager.model.mock_endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let emitter: Arc<dyn Emitter> = Arc::new(NoopEmitter);
+        let old_slot = day_dir.join("210000");
+        fs::create_dir(&old_slot).unwrap();
+        let old_highlight = old_slot.join("01_hiroryota_2026-12-13_210000.mp4");
+        fs::copy(&early, &old_highlight).unwrap();
+        crate::recording::meta::ensure_meta(&old_highlight, "2026-12-13T13:00:00Z");
+        mark_export_complete(&old_highlight, &early);
+        let mut old_job = Highlights::make_job(vec![early.clone(), late.clone()]);
+        old_job.show_archive = Some(super::super::show_archive::ShowArchive {
+            directory: old_slot.clone(),
+            recording: old_slot.join("00_hiroryota_2026-12-13_210000.mp4"),
+            highlight: old_highlight.clone(),
+            room: day.room.clone(),
+            started_at: "2026-12-13T13:00:00Z".into(),
+        });
+        old_job.output = Some(old_highlight);
+        old_job.phase = "failed".into();
+        atomic_json(&old_slot.join(".str-show.json"), &old_job.id).unwrap();
+        manager.write(&root, &old_job, &emitter).unwrap();
+        let session = day.archive_session();
+        let job = manager.enqueue_archive(&root, &day.room, &session, sources, 0.0, true,
+            false, Some(&day), &emitter).unwrap().unwrap();
+        manager.run(&root, job, None, &emitter).await;
+        let saved = manager.broadcast_job(&root, &session).unwrap();
+        assert_eq!(saved.phase, "done", "{:?}", saved.detail);
+        let whole = root.join("hiroryota/hiroryota_2026-12-13.mp4");
+        let highlight = root.join("hiroryota/hiroryota_2026-12-13_精选.mp4");
+        assert_eq!(saved.recording_output.as_ref(), Some(&whole));
+        assert_eq!(saved.output.as_ref(), Some(&highlight));
+        assert!(!day_dir.exists());
+        assert!(super::super::show_archive::is_highlight(&highlight));
+        let timeline = Timeline::from_video(&whole).unwrap();
+        assert!((timeline.seconds - 6.0).abs() < 0.15);
+        assert_eq!(timeline.gaps.len(), 1);
+        let frame = |seek: &str| {
+            std::process::Command::new(crate::core::runtime::tool("ffmpeg"))
+                .args(["-v", "error", "-ss", seek, "-i"]).arg(&whole)
+                .args(["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+                .output().unwrap().stdout
+        };
+        let first = frame("0.5");
+        let second = frame("4.0");
+        assert!(first[0] > first[2] && second[2] > second[0]);
+        server.abort();
         fs::remove_dir_all(root).unwrap();
     }
 

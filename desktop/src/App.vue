@@ -144,7 +144,16 @@
 		}
 	}
 
+	let unlistenStreamProblem: (() => void) | undefined;
+
 	onMounted(async () => {
+		unlistenStreamProblem = await on("recording-stream-problem", (payload) => {
+			const { username, kind } = payload as { username: string; kind: string };
+			switch (kind) {
+				case "missing_key": toast(t("livePreview.missingKey", { username }), "warning"); break;
+				case "cdn_download": toast(t("livePreview.cdnDownloadFailed", { username }), "warning"); break;
+			}
+		});
         unlistenExit = await on("app-exiting", handleExit);
 		void refreshDisk();
 		diskTimer = setInterval(refreshDisk, 30000);
@@ -242,6 +251,7 @@
 		unlistenDisconnect?.();
 		unlistenWarnings?.();
 		unlistenLocaleWarnings?.();
+		unlistenStreamProblem?.();
 	});
 </script>
 

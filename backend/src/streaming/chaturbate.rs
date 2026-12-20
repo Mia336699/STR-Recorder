@@ -2,14 +2,40 @@
 use super::stripchat::{StreamInfo, StripchatApi};
 use crate::core::error::{AppError, Result};
 use regex::Regex;
-use reqwest::Client;
+use reqwest::{Client, Response, StatusCode, header::RETRY_AFTER};
 use serde_json::Value;
-use std::{collections::HashMap, process::Stdio, sync::LazyLock};
+use std::{collections::HashMap, process::Stdio, sync::LazyLock, time::{Duration, Instant}};
 use tokio::io::AsyncWriteExt;
 
 static DOSSIER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:window\.)?initialRoomDossier\s*=\s*("(?:\\.|[^"\\])*")"#).unwrap()
 });
+
+// The monitor and previews create independent clients for the same public endpoints.
+static ROOM_LOOKUP_PAUSE: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+
+fn retry_delay(value: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Duration {
+    value.and_then(|value| {
+        let value = value.trim();
+        value.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+            let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            Some(date.signed_duration_since(now).to_std().unwrap_or_default())
+        })
+    }).unwrap_or(Duration::from_secs(60))
+}
+
+fn check_room_lookup_status(response: &Response) -> Result<()> {
+    if response.status() != StatusCode::TOO_MANY_REQUESTS {
+        return Ok(());
+    }
+    let header = response.headers().get(RETRY_AFTER).and_then(|value| value.to_str().ok());
+    let delay = retry_delay(header, chrono::Utc::now());
+    let now = Instant::now();
+    let deadline = now.checked_add(delay).unwrap_or(now + Duration::from_secs(60));
+    let mut pause = ROOM_LOOKUP_PAUSE.lock();
+    *pause = Some(pause.map_or(deadline, |previous| previous.max(deadline)));
+    Err(AppError::ChaturbateRateLimited)
+}
 
 type AudioSegmentCache = HashMap<(String, u32), (String, Option<String>)>;
 
@@ -37,6 +63,9 @@ impl ChaturbateApi {
         resolution: u32,
         higher: bool,
     ) -> Result<StreamInfo> {
+        if ROOM_LOOKUP_PAUSE.lock().is_some_and(|deadline| deadline > Instant::now()) {
+            return Err(AppError::ChaturbateRateLimited);
+        }
         // Public AJAX endpoint used by the site player. Do not provide session cookies
         // or attempt to bypass authentication, geo restrictions, or access challenges.
         let response = self
@@ -48,9 +77,9 @@ impl ChaturbateApi {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(format!("room_slug={name}"))
             .send()
-            .await?
-            .error_for_status()?;
-        let body = response.text().await?;
+            .await?;
+        check_room_lookup_status(&response)?;
+        let body = response.error_for_status()?.text().await?;
         let mut info = match serde_json::from_str::<Value>(&body) {
             Ok(mut room) if room["room_status"].is_string() => {
                 room["hls_source"] = room["url"].clone();
@@ -63,7 +92,8 @@ impl ChaturbateApi {
                     .header("Referer", "https://chaturbate.com/")
                     .send()
                     .await?;
-                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                check_room_lookup_status(&response)?;
+                if response.status() == StatusCode::NOT_FOUND {
                     return Err(AppError::UserNotFound(name.into()));
                 }
                 parse_room(&response.error_for_status()?.text().await?)?
@@ -401,6 +431,15 @@ async fn mux_av_segment(video: Vec<u8>, audio: Vec<u8>) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uses_retry_after_seconds_or_date_with_a_default_pause() {
+        let now = "2026-12-16T00:00:00Z".parse().unwrap();
+        assert_eq!(super::retry_delay(Some("90"), now).as_secs(), 90);
+        assert_eq!(super::retry_delay(Some("Wed, 16 Dec 2026 00:02:00 GMT"), now).as_secs(), 120);
+        assert_eq!(super::retry_delay(Some("invalid"), now).as_secs(), 60);
+        assert_eq!(super::retry_delay(None, now).as_secs(), 60);
+    }
+
     use super::*;
     fn page(state: &str, source: &str) -> String {
         let room = serde_json::json!({"room_status":state,"hls_source":source,"num_viewers":"123"})

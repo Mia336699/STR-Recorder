@@ -60,6 +60,7 @@ const keyError = ref(""),
 	syncMessage = ref(""),
 	newPkey = ref(""),
 	newPdkey = ref("");
+const keyFileInput = ref<HTMLInputElement | null>(null);
 const visibleKeys = ref(new Set<string>());
 const themeOptions: Appearance[] = ["system", "dark", "light"];
 const keys = computed(() => Object.entries(keyStore.value.keys));
@@ -353,6 +354,33 @@ async function syncKeys() {
 		);
 	} catch (e) {
 		keyError.value = t("settings.mouflonSyncFailed", { error: String(e) });
+	} finally {
+		keyBusy.value = false;
+	}
+}
+async function importKeys(event: Event) {
+	const input = event.target as HTMLInputElement;
+	const file = input.files?.[0];
+	input.value = "";
+	if (!file || keyBusy.value) return;
+	keyError.value = "";
+	syncMessage.value = "";
+	keyBusy.value = true;
+	try {
+		if (file.size > 1024 * 1024) {
+			keyError.value = t("settings.mouflonImportTooLarge");
+			return;
+		}
+		const result = await call<{
+			added: number;
+			existing: number;
+			invalid: number;
+			keystreamOnly: number;
+		}>("import_local_mouflon_keys", { json: await file.text() });
+		await loadKeys();
+		syncMessage.value = t("settings.mouflonImportDone", result);
+	} catch (e) {
+		keyError.value = t("settings.mouflonImportFailed", { error: String(e) });
 	} finally {
 		keyBusy.value = false;
 	}
@@ -695,6 +723,16 @@ function date(value: string | null) {
 							}}</Button
 						>
 					</div>
+					<input
+						ref="keyFileInput"
+						type="file"
+						accept=".json,application/json"
+						hidden
+						@change="importKeys"
+					/>
+					<Button variant="outline" :disabled="keyBusy" @click="keyFileInput?.click()">
+						{{ t("settings.mouflonImport") }}
+					</Button>
 					<p
 						v-if="syncMessage"
 						class="text-xs text-[var(--live)]"

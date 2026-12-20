@@ -34,6 +34,10 @@ impl Day {
         self.directory(root).join(format!("01_{name}_{}.mp4", self.date))
     }
 
+    pub(super) fn archive_session(&self) -> String {
+        format!("daily:{}/{}", self.room, self.date)
+    }
+
     pub fn from_path(root: &Path, path: &Path) -> Option<Self> {
         let (room, directory) = room_directory(root, path)?;
         if directory.strip_prefix(root).ok()?.components().count() != 2 { return None; }
@@ -78,6 +82,50 @@ pub fn is_video(path: &Path) -> bool {
 
 pub fn entries(directory: &Path) -> impl Iterator<Item = PathBuf> {
     fs::read_dir(directory).into_iter().flatten().flatten().map(|entry| entry.path())
+}
+
+/// Gather a complete inventory before handing work to the destructive archive transaction.
+pub(super) fn daily_sources(root: &Path, day: &Day) -> Result<Vec<PathBuf>> {
+    let directory = day.directory(root);
+    if !directory.is_dir() { return Ok(Vec::new()); }
+    if directory.canonicalize()? != directory {
+        return Err("日期目录不能是符号链接".into());
+    }
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let stem = path.file_stem().and_then(|name| name.to_str()).unwrap_or_default();
+        let named_part = naming::parse(stem).is_some();
+        if entry.file_type()?.is_dir() && named_part {
+            return Ok(Vec::new());
+        }
+        if !is_video(&path) || is_daily_export(&path) || !(named_part || meta::read_meta(&path).is_some()) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() { return Err("原分卷路径不是普通文件。".into()); }
+        let Ok(path) = crate::commands::recording_cmd::completed_recording_path(root, &path) else {
+            return Ok(Vec::new());
+        };
+        sources.push(path);
+    }
+    for path in entries(&root.join(&day.room)) {
+        if path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("00_"))
+            && super::show_archive::room_video_catalog(&path).is_some_and(|catalog| {
+                catalog.parent().and_then(Path::file_name).is_some_and(|name| name == day.date.to_string().as_str())
+            })
+        {
+            sources.push(crate::commands::recording_cmd::completed_recording_path(root, &path)?);
+        }
+    }
+    let mut ordered = Vec::new();
+    for path in sources {
+        let started = meta::read_meta(&path).and_then(|m| DateTime::parse_from_rfc3339(&m.started_at).ok())
+            .ok_or("录像缺少实际开始时间，无法安全归档。")?;
+        ordered.push((started, path));
+    }
+    ordered.sort();
+    Ok(ordered.into_iter().map(|(_, path)| path).collect())
 }
 
 #[derive(Serialize, Deserialize)]

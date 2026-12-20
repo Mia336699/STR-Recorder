@@ -259,6 +259,18 @@ pub async fn remove_mouflon_key(
 }
 
 #[tauri::command]
+pub fn import_local_mouflon_keys(
+    json: String,
+    state: State<'_, DesktopState>,
+) -> CmdResult<stripchat_recorder_lib::config::settings::MouflonImportSummary> {
+    let summary = state.app_state.import_local_mouflon_keys(&json).map_err(map_err)?;
+    if summary.added > 0 {
+        state.emitter.emit("mouflon-keys-updated", &state.app_state.get_mouflon_keys_store());
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
 pub async fn sync_mouflon_keys(state: State<'_, DesktopState>) -> CmdResult<serde_json::Value> {
     let settings = state.app_state.get_settings();
     let url = settings

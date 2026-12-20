@@ -27,6 +27,9 @@ pub enum AppError {
     UserNotFound(String),
     /// 其他错误 / Other errors
     Other(String),
+    ChaturbateRateLimited,
+    MissingMouflonKey,
+    CdnDownloadFailed,
 }
 
 impl fmt::Display for AppError {
@@ -40,6 +43,9 @@ impl fmt::Display for AppError {
             Self::NotRecording(s) => write!(f, "Not recording: {}", s),
             Self::UserNotFound(s) => write!(f, "User not found: {}", s),
             Self::Other(s) => write!(f, "{}", s),
+            Self::ChaturbateRateLimited => f.write_str("Chaturbate 取流请求过多（429），请稍后重试"),
+            Self::MissingMouflonKey => f.write_str("本机缺少匹配的 Mouflon 密钥"),
+            Self::CdnDownloadFailed => f.write_str("直播分片 CDN 下载失败"),
         }
     }
 }

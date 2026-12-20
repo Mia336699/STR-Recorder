@@ -60,6 +60,7 @@ fn select_preview_source(
         Err(AppError::UserNotFound(_) | AppError::StreamOffline(_)) => {
             Err(SourceError::terminal("直播已结束或当前房间不可公开播放"))
         }
+        Err(error @ AppError::ChaturbateRateLimited) => Err(SourceError::retry(error.to_string())),
         Err(error) => {
             if lookup_allows_public_source_reuse(&error) && let Some(source) = existing() {
                 return Ok(source);
@@ -236,7 +237,8 @@ impl PreviewManager {
                     Err(error) if error.terminal || retries == 3 => return Err(error),
                     Err(error) => {
                         tracing::warn!(room = %session.username, reason = %error.message, "Retrying live preview");
-                        retries += 1; self.publish(&session, "retrying", Some(format!("连接中断，正在重试（{retries}/3）")));
+                        retries += 1;
+                        self.publish(&session, "retrying", Some(format!("{}，正在重试（{retries}/3）", error.message)));
                         tokio::select! { _ = cancel.changed() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(1 << (retries - 1))) => {} }
                         // A new source may restart timestamps. Remove old segments before re-opening WebKit.
                         let _ = tokio::fs::remove_dir_all(&session.dir).await;
@@ -394,6 +396,7 @@ async fn feed_stripchat_preview(
 ) -> Result<(), SourceError> {
     const IN_FLIGHT_BATCHES: usize = 3;
     let (queue, mut batches) = mpsc::channel::<StripchatPreviewBatch>(1);
+    let cdn_failed = AtomicBool::new(false);
     let producer = async {
         let prefix = get_url_prefix(url);
         let mut queued = HashSet::new();
@@ -402,7 +405,10 @@ async fn feed_stripchat_preview(
         loop {
             if let Ok(playlist) = api.fetch_playlist(url).await {
                 let (segments, header) = parse_playlist(&playlist, &prefix, api.mouflon_keys())
-                    .map_err(|_| SourceError::terminal("当前直播格式暂不支持预览"))?;
+                    .map_err(|error| match error {
+                        AppError::MissingMouflonKey => SourceError::terminal(error.to_string()),
+                        _ => SourceError::terminal("当前直播格式暂不支持预览"),
+                    })?;
                 queued.retain(|sequence| segments.iter().any(|s| s.sequence == *sequence));
                 let header_path = header.as_deref()
                     .map(|url| url.split('?').next().unwrap_or(url));
@@ -411,6 +417,7 @@ async fn feed_stripchat_preview(
                         Some(url) => match api.download_segment(url).await {
                             Ok(bytes) => bytes.into(),
                             Err(_) => {
+                                cdn_failed.store(true, Ordering::Relaxed);
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                                 continue;
                             }
@@ -426,6 +433,8 @@ async fn feed_stripchat_preview(
                     let batch = StripchatPreviewBatch { init: Arc::clone(&init), segments: group.to_vec() };
                     if queue.send(batch).await.is_err() { return Ok(()); }
                 }
+            } else {
+                cdn_failed.store(true, Ordering::Relaxed);
             }
             tokio::time::sleep(Duration::from_millis(900)).await;
         }
@@ -438,7 +447,14 @@ async fn feed_stripchat_preview(
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => return Err(SourceError::retry("直播长时间没有新画面")),
+                _ = tokio::time::sleep_until(deadline) => {
+                    let error = if cdn_failed.load(Ordering::Relaxed) {
+                        AppError::CdnDownloadFailed.to_string()
+                    } else {
+                        "直播长时间没有新画面".into()
+                    };
+                    return Err(SourceError::retry(error));
+                },
                 Some(batch) = batches.recv(), if submitted - next < IN_FLIGHT_BATCHES => {
                     let api = Arc::clone(api);
                     let order = submitted;
@@ -447,6 +463,9 @@ async fn feed_stripchat_preview(
                 }
                 Some(result) = downloads.join_next(), if !downloads.is_empty() => {
                     let (order, media) = result.map_err(|_| SourceError::retry("直播片段下载失败"))?;
+                    if media.1.is_empty() {
+                        cdn_failed.store(true, Ordering::Relaxed);
+                    }
                     buffered.insert(order, media);
                     while let Some((init, fragments)) = buffered.remove(&next) {
                         next += 1;
@@ -511,6 +530,52 @@ async fn media(State(manager): State<Weak<PreviewManager>>, Path((token, file)):
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stripchat_missing_key_and_cdn_404_have_distinct_diagnostics() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::process::Stdio;
+        let app = Router::new()
+            .route("/protected.m3u8", get(|| async {
+                "#EXTM3U\n#EXT-X-MOUFLON:PSCH:1:fixture\n#EXTINF:2,\n#EXT-X-MOUFLON:URI:https://cdn.test/stream_x_456.mp4\nplaceholder.mp4\n"
+            }))
+            .route("/plain.m3u8", get(|| async { "#EXTM3U\n#EXTINF:2,\nmissing.ts\n" }))
+            .route("/missing.ts", get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = Arc::new(StreamApi::new_api_only(None, None, None).unwrap());
+
+        let check = |playlist: &'static str| {
+            let api = api.clone();
+            async move {
+                let mut sink = tokio::process::Command::new("/bin/cat")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let mut input = sink.stdin.take().unwrap();
+                let result = feed_stripchat_preview(
+                    &api, &format!("http://{address}/{playlist}"), &mut input, &AtomicUsize::new(0),
+                ).await.unwrap_err();
+                drop(input);
+                sink.wait().await.unwrap();
+                result
+            }
+        };
+        let (missing, cdn) = tokio::time::timeout(
+            Duration::from_secs(42),
+            async { tokio::join!(check("protected.m3u8"), check("plain.m3u8")) },
+        ).await.unwrap();
+        server.abort();
+        assert!(missing.terminal);
+        assert_eq!(missing.message, AppError::MissingMouflonKey.to_string());
+        assert!(!cdn.terminal);
+        assert_eq!(cdn.message, AppError::CdnDownloadFailed.to_string());
+    }
+
     use super::*;
     use std::cell::Cell;
 
@@ -544,6 +609,13 @@ mod tests {
         assert_eq!(calls.get(), 2);
         assert!(!select_preview_source(Err(refused()), || None).unwrap_err().terminal);
         assert!(!select_preview_source(Ok(public_info(None)), || None).unwrap_err().terminal);
+    }
+
+    #[test]
+    fn rate_limited_lookup_preserves_the_reason_without_closing_an_active_preview() {
+        let error = select_preview_source(Err(AppError::ChaturbateRateLimited), || None).unwrap_err();
+        assert!(!error.terminal);
+        assert!(error.message.contains("429"));
     }
 
     #[test]

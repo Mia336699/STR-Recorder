@@ -98,7 +98,7 @@ fn collect_from_meta(
             let mut video_path = if crate::recording::show_archive::catalog(dir).is_some()
                 || crate::recording::show_archive::room_video_catalog(&path).is_some()
             {
-                if !name.starts_with("00_") || !name.ends_with(".mp4") { continue; }
+                if !name.ends_with(".mp4") || crate::recording::show_archive::is_highlight(&path) { continue; }
                 path
             } else {
                 let Some(stem) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".json")) else {

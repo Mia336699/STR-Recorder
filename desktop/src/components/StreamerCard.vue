@@ -6,6 +6,7 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "vue-i18n";
 import { publicRoomUrl, roomDisplayName, roomPlatform } from "@/lib/rooms";
+import { call } from "@/lib/api";
 import { useNotify } from "@/composables/useNotify";
 import { livePreviews } from "@/composables/useLivePreviews";
 import LivePreviewPicture from "./LivePreviewPicture.vue";
@@ -16,6 +17,7 @@ const { t, locale } = useI18n();
 const { toast } = useNotify();
 const browserUrl = computed(() => props.streamer.is_online ? publicRoomUrl(props.streamer.username) : null);
 const actions = computed(() => [
+  { key: 'watch-in-app', label: t('streamerCard.watchInApp') },
   ...(browserUrl.value ? [{ key: 'open-room', label: t('streamerCard.openInBrowser') }] : []),
   { key: 'remove', label: t('streamerCard.removeTitle'), danger: true },
 ]);
@@ -23,12 +25,24 @@ const actions = computed(() => [
 async function selectAction(key: string) {
   if (key === 'remove') {
     emit('remove');
+  } else if (key === 'watch-in-app') {
+    await watchInApp();
   } else if (key === 'open-room' && browserUrl.value) {
     try {
       await openUrl(browserUrl.value);
     } catch {
       toast(t('streamerCard.openInBrowserFailed'), 'error');
     }
+  }
+}
+async function watchInApp() {
+  try {
+    await call("open_room_webview", {
+      username: props.streamer.username,
+      chinese: locale.value.toLowerCase().startsWith("zh"),
+    });
+  } catch {
+    toast(t("streamerCard.watchInAppFailed"), "error");
   }
 }
 const displayName = computed(() => roomDisplayName(props.streamer.username));
@@ -52,7 +66,7 @@ const watching = computed(() => { const e = livePreviews.entries.get(props.strea
 <template>
   <article class="streamer-card" :class="{recording:writing,watching,offline:!streamer.is_online && !!streamer.status}" :aria-label="displayName">
     <div class="streamer-media">
-      <LivePreviewPicture :username="streamer.username" :playable="streamer.is_online && streamer.is_recordable" :thumbnail="streamer.thumbnail_url" />
+      <LivePreviewPicture :username="streamer.username" :playable="streamer.is_online && streamer.is_recordable" :thumbnail="streamer.thumbnail_url" @watch-in-app="watchInApp" />
       <span v-if="!watching" class="picture-state" :class="{public:streamer.is_recordable,restricted:streamer.is_online && !streamer.is_recordable}">{{ streamer.is_online ? streamer.status : streamer.status ? t('streamerCard.offline') : t('common.loading') }}</span>
       <span v-if="!streamer.is_online && streamer.status" class="stale-note">{{ t('ui.stale') }}</span>
     </div>

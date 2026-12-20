@@ -313,7 +313,6 @@ impl RecorderManager {
             }
             self.arm_show_deadline(&output, room, emitter);
         }
-        self.schedule_show(&output, room, emitter);
     }
 
     fn arm_show_deadline(self: &Arc<Self>, output: &std::path::Path, room: &str, emitter: &Arc<dyn Emitter>) {
@@ -360,9 +359,9 @@ impl RecorderManager {
     pub fn refresh_archive_days(self: &Arc<Self>, emitter: &Arc<dyn Emitter>) {
         use super::archive;
         let settings = self.state.get_settings();
-        if !settings.auto_highlights { return; }
+        if !settings.auto_highlights || !self.archive_ready.load(Ordering::SeqCst) { return; }
         let output = PathBuf::from(settings.output_dir);
-        let mut days = self.highlights.legacy_days(&output);
+        let mut days = HashSet::new();
         for room in archive::entries(&output) {
             for directory in archive::entries(&room) {
                 if let Some(day) = archive::Day::from_path(&output, &directory.join("recording")) {
@@ -384,8 +383,40 @@ impl RecorderManager {
         force: bool, emitter: &Arc<dyn Emitter>,
     ) -> Result<()> {
         if self.shutting_down.load(Ordering::SeqCst) { return Err("Application is shutting down".into()); }
-        if let Some(job) = self.highlights.enqueue_day(output, day, force, emitter)? {
-            self.spawn_highlights(output.to_path_buf(), job, Some((day.room.clone(), 0.0)), emitter.clone());
+        let today = chrono::Local::now().date_naive();
+        if day.date >= today {
+            if force { return Err("当天录像将在本地日期结束后统一归档。".into()); }
+            return Ok(());
+        }
+        let root = output.canonicalize()?;
+        let directory = day.directory(&root);
+        let session = day.archive_session();
+        let previous = self.highlights.broadcast_job(&root, &session);
+        let ready = previous.as_ref().is_some_and(|job| {
+            super::show_archive::transaction(&root, &job.id).join("ready.json").is_file()
+        });
+        let sources = if ready {
+            previous.unwrap().sources
+        } else {
+            let sessions = self.sessions.read();
+            if sessions.get(&day.room).is_some_and(|session| session.dir_path.starts_with(day.directory(output)))
+                || self.shows.open_date(output, &day.room, chrono::Utc::now().timestamp())? == Some(day.date)
+                || self.merging_dirs.read().iter().chain(self.waiting_merge_dirs.read().iter())
+                    .any(|path| path.starts_with(day.directory(output)))
+            {
+                return Ok(());
+            }
+            let mut sources = super::archive::daily_sources(&root, day)?;
+            self.highlights.remove_duplicate_archive_inputs(&root, day, &mut sources);
+            if sources.is_empty() { return Ok(()); }
+            drop(sessions);
+            sources
+        };
+        if !directory.is_dir() { return Ok(()); }
+        if let Some(job) = self.highlights.enqueue_archive(&root, &day.room, &session, sources,
+            0.0, true, force, Some(day), emitter)?
+        {
+            self.spawn_highlights(root, job, Some((day.room.clone(), 0.0)), emitter.clone());
         }
         Ok(())
     }
@@ -398,7 +429,7 @@ impl RecorderManager {
                     && let (Some(archive), Some(session)) = (&job.show_archive, &job.session_id)
                 {
                     let ready = super::show_archive::transaction(&output, &job.id).join("ready.json").is_file();
-                    if ready || job.sources.iter().all(|path| path.is_file()) {
+                    if ready && (job.day.is_some() || job.sources.iter().any(|path| !path.is_file())) {
                         if let Err(error) = self.queue_broadcast(&output, &archive.room, session,
                             job.sources.clone(), job.covered_seconds(), true, ready, emitter)
                         {
@@ -432,39 +463,8 @@ impl RecorderManager {
             || self.shutting_down.load(Ordering::SeqCst) || !self.state.get_settings().auto_highlights {
             return;
         }
-        let shows = match self.shows.list(output, room) {
-            Ok(shows) => shows,
-            Err(error) => { tracing::warn!("Could not read broadcasts for {room}: {error}"); return; }
-        };
-        let mut dates = HashSet::new();
-        for show in shows {
-            let (paths, seconds, ready) = show.available(output, usize::MAX);
-            if show.per_show_archive {
-                let finalizing = show.all_parts_ready(&paths);
-                let previous = self.highlights.broadcast_job(output, &show.id);
-                let checkpoint = previous.as_ref().map_or(0.0, |job| job.covered_seconds());
-                let offline_update = ready && show.offline_checkpoint().is_some()
-                    && previous.as_ref().is_none_or(|job| job.sources != paths);
-                let resuming = previous.as_ref().is_some_and(|job| {
-                    super::show_archive::transaction(output, &job.id).join("ready.json").is_file()
-                });
-                let due = finalizing || !show.sealed && (seconds >= checkpoint + CHECKPOINT || offline_update);
-                if (!paths.is_empty() && due) || resuming {
-                    if let Err(error) = self.queue_broadcast(output, room, &show.id, paths, seconds, finalizing || resuming, false, emitter) {
-                        tracing::warn!("Could not queue show archive for {room}: {error}");
-                    }
-                }
-                continue;
-            }
-            if paths.is_empty() || !(seconds >= CHECKPOINT || ready && show.offline_checkpoint().is_some()) {
-                continue;
-            }
-            if let Some(date) = super::archive::session_time(&show.id).and_then(super::archive::local_date) {
-                dates.insert(date);
-            }
-        }
-        for date in dates {
-            if let Some(day) = super::archive::Day::new(room, date)
+        for directory in super::archive::entries(&output.join(room)) {
+            if let Some(day) = super::archive::Day::from_path(output, &directory.join("recording"))
                 && let Err(error) = self.queue_archive_day(output, &day, false, emitter)
             {
                 tracing::warn!("Could not queue archive for {room}: {error}");
@@ -486,6 +486,9 @@ impl RecorderManager {
         let root = output.canonicalize()?;
         let source = &sources[0];
         let timeline = Timeline::from_video(source);
+        if let Some(day) = super::archive::Day::from_path(&root, source) {
+            return self.queue_archive_day(&root, &day, true, &emitter);
+        }
         if let Some(timeline) = timeline.as_ref().filter(|t| t.per_show_archive) {
             let previous = self.highlights.broadcast_job(&root, &timeline.session);
             if let Some(archive) = previous.as_ref().and_then(|job| job.show_archive.as_ref()) {
@@ -495,18 +498,6 @@ impl RecorderManager {
                     return self.queue_broadcast(&root, &archive.room, &timeline.session, sources, 0.0, true, true, &emitter);
                 }
             }
-            let day = super::archive::Day::from_path(&root, source).ok_or("直播录像日期缺失")?;
-            let show = self.shows.list(&root, &day.room)?.into_iter().find(|show| show.id == timeline.session)
-                .ok_or("未找到直播场次")?;
-            let (parts, seconds, _) = show.available(&root, usize::MAX);
-            let finalizing = show.all_parts_ready(&parts);
-            if parts.is_empty() { return Err("没有已完成的原分卷".into()); }
-            return self.queue_broadcast(&root, &day.room, &timeline.session, parts, seconds, finalizing, true, &emitter);
-        }
-        if let Some(day) = super::archive::known_day(&root, source, timeline.as_ref().map(|t| t.session.as_str()))
-            && super::archive::Day::from_path(&root, source).is_some()
-        {
-            return self.queue_archive_day(&root, &day, true, &emitter);
         }
         self.enqueue_highlights(output, sources, emitter)
     }
@@ -1153,6 +1144,7 @@ impl RecorderManager {
         let mut total_downloaded: u64 = 0;
         // 累计下载失败的分片数 / Total failed segment downloads
         let mut total_failed: u64 = 0;
+        let mut last_stream_problem = None;
         const MAX_RETRIES: u32 = 10;
         const MAX_PLAYLIST_REFRESH_FAILURES: u32 = 5;
         const CDN_FAILURE_REFRESH_THRESHOLD: usize = 3;
@@ -1231,6 +1223,7 @@ impl RecorderManager {
                                 total_failed += cdn_fail as u64;
                             }
                             if n > 0 {
+                                last_stream_problem = None;
                                 self.note_preview_source(username, playlist_url, audio_playlist_url);
                                 consecutive_cdn_failures = 0;
                                 retry_count = 0;
@@ -1319,6 +1312,18 @@ impl RecorderManager {
                             }
                         }
                         Err(e) => {
+                            let problem = match &e {
+                                AppError::MissingMouflonKey => Some("missing_key"),
+                                AppError::CdnDownloadFailed => Some("cdn_download"),
+                                _ => None,
+                            };
+                            if problem.is_some() && problem != last_stream_problem {
+                                last_stream_problem = problem;
+                                emitter.emit("recording-stream-problem", &serde_json::json!({
+                                    "username": username,
+                                    "kind": problem,
+                                }));
+                            }
                             tracing::error!("Fetch error → {}: {}, attempting playlist refresh", username, e);
                             consecutive_cdn_failures = 0;
                             match api.get_stream_info(username, true).await {
@@ -1502,10 +1507,7 @@ impl RecorderManager {
         }
 
         if new_segments > 0 && cdn_failures == new_segments {
-            return Err(AppError::Other(format!(
-                "All {} new segments failed (CDN 404 / token expired), refreshing playlist",
-                new_segments
-            )));
+            return Err(AppError::CdnDownloadFailed);
         }
 
         Ok((written, cdn_failures))

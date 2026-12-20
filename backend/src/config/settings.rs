@@ -10,7 +10,7 @@ use crate::core::error::{AppError, Result};
 use crate::postprocess::pipeline::PipelineConfig;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -32,6 +32,22 @@ pub struct MouflonKeysStore {
     /// Timestamp of the last manual key add/remove (RFC 3339).
     #[serde(default)]
     pub manual_updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LocalMouflonKeyFile {
+    keys: HashMap<String, String>,
+    #[serde(default)]
+    keystreams: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MouflonImportSummary {
+    pub added: usize,
+    pub existing: usize,
+    pub invalid: usize,
+    pub keystream_only: usize,
 }
 
 /// 后处理任务状态快照（序列化后发送给前端）。
@@ -121,7 +137,7 @@ pub struct Settings {
     pub server_port: u16,
     /// Mouflon Keys 同步 Worker URL（为空则不启用自动同步）
     /// Mouflon Keys sync Worker URL (empty = auto-sync disabled)
-    #[serde(default = "default_mouflon_sync_url")]
+    #[serde(default)]
     pub mouflon_sync_url: Option<String>,
     /// Mouflon Keys 同步 Worker 鉴权 Token（对应 Worker 的 AUTH_TOKEN 环境变量）
     /// Mouflon Keys sync Worker auth token (corresponds to Worker's AUTH_TOKEN env var)
@@ -131,11 +147,6 @@ pub struct Settings {
     /// Whether the first-launch setup wizard has been completed (false = show Setup page)
     #[serde(default)]
     pub setup_done: bool,
-}
-
-/// Mouflon 同步地址的默认值 / Default value for Mouflon sync URL
-fn default_mouflon_sync_url() -> Option<String> {
-    Some("https://mouflon.chantrail.com".to_string())
 }
 
 /// 合并格式的默认值 / Default value for merge format
@@ -205,7 +216,7 @@ impl Default for Settings {
             max_tmp_dir_gb: default_max_tmp_dir_gb(),
             language: default_language(),
             server_port: default_server_port(),
-            mouflon_sync_url: default_mouflon_sync_url(),
+            mouflon_sync_url: None,
             mouflon_sync_token: None,
             setup_done: false,
         }
@@ -276,7 +287,10 @@ impl AppState {
     /// 从磁盘加载配置并初始化应用状态，确保输出目录存在。
     /// Load configuration from disk and initialize application state, ensuring the output directory exists.
     pub fn new() -> Result<Arc<Self>> {
-        let config_dir = Self::config_dir();
+        Self::load_config(Self::config_dir())
+    }
+
+    fn load_config(config_dir: PathBuf) -> Result<Arc<Self>> {
         fs::create_dir_all(&config_dir)?;
 
         // 从拆分文件加载各部分数据 / Load each section from split files
@@ -437,6 +451,50 @@ impl AppState {
     /// Get the full Mouflon key store (including timestamps), for frontend display.
     pub fn get_mouflon_keys_store(&self) -> MouflonKeysStore {
         self.data.read().mouflon_keys.clone()
+    }
+
+    pub fn import_local_mouflon_keys(&self, json: &str) -> Result<MouflonImportSummary> {
+        if json.len() > 1024 * 1024 {
+            return Err(AppError::Other("Mouflon JSON exceeds 1 MiB".into()));
+        }
+        let imported: LocalMouflonKeyFile = serde_json::from_str(json)
+            .map_err(|_| AppError::Other("Invalid Mouflon key file. Expected a JSON keys map.".into()))?;
+        let mut data = self.data.write();
+        let mut next = data.mouflon_keys.clone();
+        let mut summary = MouflonImportSummary {
+            keystream_only: imported.keystreams.keys().filter(|pkey| {
+                !imported.keys.get(*pkey).is_some_and(|pdkey| !pdkey.trim().is_empty())
+            }).count(),
+            ..Default::default()
+        };
+        for (pkey, pdkey) in imported.keys {
+            if pdkey.trim().is_empty() && imported.keystreams.contains_key(&pkey) {
+                continue;
+            }
+            if [&pkey, &pdkey].iter().any(|field| {
+                field.is_empty() || field.chars().any(|c| c.is_whitespace() || c.is_control())
+            }) {
+                summary.invalid += 1;
+                continue;
+            }
+            match next.keys.entry(pkey) {
+                Entry::Vacant(entry) => {
+                    entry.insert(pdkey);
+                    summary.added += 1;
+                }
+                Entry::Occupied(mut entry) if entry.get().trim().is_empty() => {
+                    entry.insert(pdkey);
+                    summary.added += 1;
+                }
+                Entry::Occupied(_) => summary.existing += 1,
+            }
+        }
+        if summary.added > 0 {
+            next.manual_updated_at = Some(chrono::Utc::now().to_rfc3339());
+            crate::recording::highlights::atomic_json(&self.config_dir.join("mouflon_keys.json"), &next)?;
+            data.mouflon_keys = next;
+        }
+        Ok(summary)
     }
 
     /// 添加或更新一个 Mouflon 密钥对，更新 manual_updated_at 并保存。
@@ -881,5 +939,55 @@ mod highlight_settings_tests {
         settings.auto_highlights = false;
         let mut reloaded: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(!reloaded.apply_highlight_defaults() && !reloaded.auto_highlights);
+    }
+}
+
+#[cfg(test)]
+mod mouflon_import_tests {
+    use super::*;
+
+    #[test]
+    fn imports_v055_local_file_from_an_empty_profile_and_preserves_duplicates() {
+        let root = std::env::temp_dir().join(format!("str-key-import-{}", rand::random::<u64>()));
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        let settings = Settings {
+            output_dir: root.join("recordings").to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        fs::write(config.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        let state = AppState::load_config(config.clone()).unwrap();
+        assert!(state.get_mouflon_keys().is_empty());
+        assert!(state.get_settings().mouflon_sync_url.is_none());
+
+        let first = state.import_local_mouflon_keys(r#"{
+            "keys":{"fixture-a":"sample-a","empty":"","white space":"value","stream-only":""},
+            "keystreams":{"stream-only":"synthetic","another-stream":"synthetic"},
+            "auto_synced_at":"2000-01-01T00:00:00Z"
+        }"#).unwrap();
+        assert_eq!((first.added, first.existing, first.invalid, first.keystream_only), (1, 0, 2, 2));
+
+        state.add_mouflon_key("fixture-b", "").unwrap();
+        let second = state.import_local_mouflon_keys(r#"{
+            "keys":{"fixture-a":"different","fixture-b":"sample-b"}
+        }"#).unwrap();
+        assert_eq!((second.added, second.existing), (1, 1));
+        let key_path = config.join("mouflon_keys.json");
+        let contents = fs::read(&key_path).unwrap();
+        assert!(state.import_local_mouflon_keys(r#"{"unrelated":true}"#).is_err());
+        let unchanged = state.import_local_mouflon_keys(r#"{"keys":{"fixture-a":"different"}}"#).unwrap();
+        assert_eq!((unchanged.added, unchanged.existing), (0, 1));
+        assert_eq!(fs::read(&key_path).unwrap(), contents);
+
+        let reloaded = AppState::load_config(config).unwrap();
+        let keys = reloaded.get_mouflon_keys_store();
+        assert_eq!(keys.keys, HashMap::from([
+            ("fixture-a".into(), "sample-a".into()),
+            ("fixture-b".into(), "sample-b".into()),
+        ]));
+        assert!(keys.manual_updated_at.is_some());
+        assert!(keys.auto_synced_at.is_none());
+        assert!(reloaded.get_settings().mouflon_sync_url.is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -70,7 +70,10 @@ pub fn parse_playlist(
         .transpose()?;
     let mut segments = Vec::new();
     let mut mp4_header_url = None;
-    let mut current_pkey: Option<&str> = None;
+    let mut current_key = None;
+    let mut key_required = false;
+    let mut missing_key = false;
+    let mut usable_segment = false;
     let mut duration_secs = 0.0;
     let mut discontinuity = false;
 
@@ -108,12 +111,12 @@ pub fn parse_playlist(
         }
         // 解析 Mouflon 加密标签，获取当前 pkey 对应的解密密钥
         // Parse Mouflon encryption tag to get the decryption key for the current pkey
-        if line.contains("#EXT-X-MOUFLON:PSCH") {
-            let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 4 {
-                let pkey = parts[3];
-                current_pkey = mouflon_keys.get(pkey).map(|s| s.as_str());
-            }
+        if let Some((_, id)) = line.strip_prefix("#EXT-X-MOUFLON:PSCH:")
+            .and_then(|tag| tag.split_once(':'))
+        {
+            key_required = !id.trim().is_empty();
+            current_key = mouflon_keys.get(id.trim())
+                .map(String::as_str).filter(|key| !key.trim().is_empty());
         }
 
         // 解析 fMP4 初始化段 URL（EXT-X-MAP）
@@ -138,6 +141,11 @@ pub fn parse_playlist(
             None
         };
 
+        if mouflon_uri_line.is_some() && key_required && current_key.is_none() {
+            missing_key = true;
+        } else {
+            usable_segment = true;
+        }
         let url = if let Some(mouflon_line) = mouflon_uri_line {
             let raw_url = mouflon_line.trim_start_matches("#EXT-X-MOUFLON:URI:");
             let encoded_url = if raw_url.starts_with("https://") {
@@ -150,7 +158,7 @@ pub fn parse_playlist(
 
             // 若有解密密钥则解密 URL，否则直接使用
             // Decrypt URL if key is available, otherwise use as-is
-            if let Some(key) = current_pkey {
+            if let Some(key) = current_key {
                 decrypt_segment_url(&encoded_url, key).unwrap_or(encoded_url)
             } else {
                 encoded_url
@@ -180,6 +188,9 @@ pub fn parse_playlist(
         duration_secs = 0.0;
     }
 
+    if missing_key && !usable_segment {
+        return Err(AppError::MissingMouflonKey);
+    }
     Ok((segments, mp4_header_url))
 }
 
@@ -282,6 +293,17 @@ mod tests {
             .is_ok()
         );
     }
+    #[test]
+    fn distinguishes_an_advertised_missing_key_from_plain_segments() {
+        let protected = "#EXTM3U\n#EXT-X-MOUFLON:PSCH:1:fixture\n#EXTINF:2,\n#EXT-X-MOUFLON:URI:https://cdn.test/stream_x_456.mp4\nplaceholder.mp4\n";
+        for keys in [HashMap::new(), HashMap::from([("fixture".into(), " ".into())])] {
+            assert!(matches!(parse_playlist(protected, "https://cdn.test/live", &keys),
+                Err(AppError::MissingMouflonKey)));
+            let mixed = format!("{protected}#EXTINF:2,\nplain.ts\n");
+            assert!(parse_playlist(&mixed, "https://cdn.test/live", &keys).is_ok());
+        }
+    }
+
     #[test]
     fn keeps_stripchat_mouflon_sequences() {
         let text = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\n#EXT-X-MOUFLON:URI:https://cdn.test/stream_x_456.mp4\nplaceholder.mp4";

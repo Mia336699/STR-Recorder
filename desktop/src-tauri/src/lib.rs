@@ -11,6 +11,7 @@ mod shutdown_ui;
 mod commands;
 mod emitter;
 mod state;
+mod room_webview;
 
 use crate::emitter::TauriEmitter;
 use crate::state::DesktopState;
@@ -75,7 +76,7 @@ pub fn run() {
             if event.id().as_ref() == "safe-quit" { app.exit(1); }
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() == "main" && let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.app_handle().try_state::<DesktopState>() {
                     if !state.exit_ready.load(Ordering::SeqCst) {
                         api.prevent_close();
@@ -109,64 +110,75 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::start_live_preview,
-            commands::stop_live_preview,
-            commands::stop_all_live_previews,
-            commands::get_live_preview_status,
-            // Streamers
-            commands::list_streamers,
-            commands::add_streamer,
-            commands::remove_streamer,
-            commands::set_auto_record,
-            commands::start_recording,
-            commands::stop_recording,
-            commands::verify_streamer,
-            // Settings
-            commands::get_settings,
-            commands::choose_recording_directory,
-            commands::get_runtime_tools,
-            commands::save_settings_cmd,
-            commands::get_disk_space,
-            // Mouflon Keys
-            commands::list_mouflon_keys,
-            commands::add_mouflon_key,
-            commands::remove_mouflon_key,
-            commands::sync_mouflon_keys,
-            // Recordings
-            commands::list_recordings,
-            commands::list_highlights,
-            commands::tasks_paused,
-            commands::cancel_all_tasks,
-            commands::restart_all_tasks,
-            commands::generate_highlights,
-            commands::regenerate_show_highlights,
-            commands::retry_recording_merge,
-            commands::get_merging_dirs,
-            commands::delete_recording,
-            commands::open_recording,
-            commands::authorize_recording_media,
-            commands::inspect_recording,
-            commands::reveal_recording,
-            commands::open_output_dir,
-            commands::read_output_file,
-            commands::get_module_outputs,
-            // Post-processing
-            commands::run_postprocess_cmd,
-            commands::run_postprocess_batch,
-            commands::cancel_postprocess,
-            commands::get_postprocess_tasks,
-            // Pipeline
-            commands::get_pipeline,
-            commands::save_pipeline,
-            commands::list_modules,
-            // Locale
-            commands::get_locale,
-            commands::list_locales,
-            // Startup warnings
-            commands::get_startup_warnings,
-            commands::remove_missing_pp_results,
-        ])
+        .invoke_handler({
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                room_webview::open_room_webview,
+                commands::start_live_preview,
+                commands::stop_live_preview,
+                commands::stop_all_live_previews,
+                commands::get_live_preview_status,
+                // Streamers
+                commands::list_streamers,
+                commands::add_streamer,
+                commands::remove_streamer,
+                commands::set_auto_record,
+                commands::start_recording,
+                commands::stop_recording,
+                commands::verify_streamer,
+                // Settings
+                commands::get_settings,
+                commands::choose_recording_directory,
+                commands::get_runtime_tools,
+                commands::save_settings_cmd,
+                commands::get_disk_space,
+                // Mouflon Keys
+                commands::list_mouflon_keys,
+                commands::add_mouflon_key,
+                commands::remove_mouflon_key,
+                commands::sync_mouflon_keys,
+                commands::import_local_mouflon_keys,
+                // Recordings
+                commands::list_recordings,
+                commands::list_highlights,
+                commands::tasks_paused,
+                commands::cancel_all_tasks,
+                commands::restart_all_tasks,
+                commands::generate_highlights,
+                commands::regenerate_show_highlights,
+                commands::retry_recording_merge,
+                commands::get_merging_dirs,
+                commands::delete_recording,
+                commands::open_recording,
+                commands::authorize_recording_media,
+                commands::inspect_recording,
+                commands::reveal_recording,
+                commands::open_output_dir,
+                commands::read_output_file,
+                commands::get_module_outputs,
+                // Post-processing
+                commands::run_postprocess_cmd,
+                commands::run_postprocess_batch,
+                commands::cancel_postprocess,
+                commands::get_postprocess_tasks,
+                // Pipeline
+                commands::get_pipeline,
+                commands::save_pipeline,
+                commands::list_modules,
+                // Locale
+                commands::get_locale,
+                commands::list_locales,
+                // Startup warnings
+                commands::get_startup_warnings,
+                commands::remove_missing_pp_results,
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                if invoke.message.webview_ref().label() != "main" {
+                    invoke.resolver.reject("Commands are only available in the main window");
+                    return true;
+                }
+                handler(invoke)
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |app, event| {

@@ -79,6 +79,32 @@ impl ShowArchive {
         Err("无法保留场次文件夹".into())
     }
 
+    pub(super) fn reserve_day(root: &Path, day: &Day, id: &str, started_at: &str) -> Result<Self> {
+        let parent = day.directory(root);
+        if parent.canonicalize()? != parent {
+            return Err("日期目录不能是符号链接".into());
+        }
+        let directory = parent.join(".str-day");
+        let name = day.room.strip_prefix("chaturbate~").unwrap_or(&day.room);
+        let label = format!("{name}_{}", day.date);
+        let archive = Self {
+            recording: directory.join(format!("{label}.mp4")),
+            highlight: directory.join(format!("{label}_精选.mp4")),
+            room: day.room.clone(),
+            directory,
+            started_at: started_at.into(),
+        };
+        if !owns(&archive.directory, id) {
+            let exports = archive.room_exports()?;
+            if [&exports.recording, &exports.highlight].iter().any(|path| path.symlink_metadata().is_ok()) {
+                return Err("直播间根目录已存在同名成片。".into());
+            }
+            fs::create_dir(&archive.directory)?;
+            atomic_json(&archive.directory.join(OWNER), &id)?;
+        }
+        Ok(archive)
+    }
+
     pub(super) fn room_exports(&self) -> Result<Self> {
         let room = self.directory.ancestors().nth(2).ok_or("直播间目录缺失")?;
         let mut archive = self.clone();
@@ -144,6 +170,12 @@ pub(crate) fn room_video_catalog(video: &Path) -> Option<PathBuf> {
     let room_name = room.file_name()?.to_str()?;
     let name = room_name.strip_prefix("chaturbate~").unwrap_or(room_name);
     let stem = video.file_stem()?.to_str()?;
+    if let Some(date) = stem.strip_prefix(name).and_then(|s| s.strip_prefix('_')) {
+        let date = date.strip_suffix("_精选").unwrap_or(date);
+        if date.parse::<chrono::NaiveDate>().is_ok() {
+            return catalog(&room.join(date).join(".str-day"));
+        }
+    }
     let label = stem
         .strip_prefix("00_")
         .or_else(|| stem.strip_prefix("01_"))?;
@@ -238,7 +270,7 @@ fn owns(directory: &Path, id: &str) -> bool {
 pub(crate) fn is_highlight(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.starts_with("01_"))
+        .is_some_and(|s| s.starts_with("01_") || s.ends_with("_精选.mp4"))
         && (room_video_catalog(path).is_some()
             || path
                 .parent()
@@ -376,6 +408,8 @@ pub(super) async fn prepare(
     dir: &Path,
     session: &str,
     parts: &[PathBuf],
+    day: Option<&Day>,
+    replaced: &[PathBuf],
 ) -> Result<Prepared> {
     check_transaction(dir)?;
     let mut media = Vec::with_capacity(parts.len());
@@ -385,11 +419,16 @@ pub(super) async fn prepare(
             return Err("原分卷路径已变更".into());
         }
         let item = Media::read(part).await?;
-        if !item
-            .timeline
-            .as_ref()
-            .is_some_and(|t| t.session == session && t.per_show_archive)
-        {
+        let belongs = match day {
+            Some(day) => Day::from_path(root, part).as_ref() == Some(day)
+                || room_video_catalog(part).is_some_and(|catalog| {
+                    catalog.parent().and_then(Path::file_name).is_some_and(|date| date == day.date.to_string().as_str())
+                        && part.parent() == Some(root.join(&day.room).as_path())
+                        && !is_highlight(part)
+                }),
+            None => item.timeline.as_ref().is_some_and(|t| t.session == session && t.per_show_archive),
+        };
+        if !belongs {
             return Err("原分卷不属于当前场次".into());
         }
         files.push(part.clone());
@@ -405,8 +444,40 @@ pub(super) async fn prepare(
                 files.push(sidecar);
             }
         }
+        if day.is_some() && room_video_catalog(part).is_some()
+            && let Some(name) = part.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("00_"))
+        {
+            let highlight = part.with_file_name(format!("01_{name}"));
+            if is_highlight(&highlight) && highlight.is_file() {
+                files.push(highlight);
+            }
+        }
         media.push(item);
     }
+    if let Some(day) = day {
+        let directory = day.directory(root);
+        for path in replaced {
+            let Some(parent) = path.parent() else { continue };
+            if !(parent == directory || parent.parent() == Some(directory.as_path()))
+                || path.canonicalize().ok().as_ref() != Some(path)
+            {
+                continue;
+            }
+            files.push(path.clone());
+            if !super::archive::is_video(path) { continue; }
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            let local_meta = path.with_file_name(format!(".{stem}.json"));
+            if local_meta.symlink_metadata().is_ok_and(|m| m.is_file()) { files.push(local_meta); }
+            files.extend(meta::meta_path_for(path).filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_file())));
+            let name = path.file_name().unwrap().to_string_lossy();
+            for suffix in ["timeline", "preserve"] {
+                let sidecar = path.with_file_name(format!(".{name}.{suffix}"));
+                if sidecar.symlink_metadata().is_ok_and(|m| m.is_file()) { files.push(sidecar); }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|file| seen.insert(file.clone()));
     for name in ["whole.mp4", "highlight.mp4", "previous.mp4"] {
         let path = dir.join(name);
         if path.exists() {
@@ -539,7 +610,10 @@ async fn merge(dir: &Path, session: &str, media: &[Media]) -> Result<Timeline> {
 
     let mut timeline = Timeline::new(session.into(), 1, false);
     timeline.per_show_archive = true;
-    for (item, length) in media.iter().zip(lengths) {
+    for (index, (item, length)) in media.iter().zip(lengths).enumerate() {
+        if index > 0 && !item.follows(&media[index - 1]) {
+            timeline.gaps.push(timeline.seconds);
+        }
         if let Some(input) = &item.timeline {
             timeline.gaps.extend(
                 input
@@ -646,6 +720,28 @@ pub(super) fn publish_preview(temporary: &Path, destination: &Path) -> Result<()
     mark_highlight(destination)
 }
 
+pub(super) fn legacy_slot_markers(archive: &ShowArchive, id: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let owner = archive.directory.join(OWNER);
+    if fs::read(&owner).ok()
+        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+        .as_deref() == Some(id)
+    {
+        paths.push(owner);
+    }
+    if owns_highlight(&archive.highlight) {
+        let marker = highlight_marker(&archive.highlight);
+        if marker.parent() == Some(archive.directory.as_path()) {
+            paths.push(marker);
+        }
+    }
+    paths
+}
+
+pub(super) fn linked_recording(archive: &ShowArchive, transaction: &Path) -> bool {
+    same_file(&archive.recording, &transaction.join("whole.mp4"))
+}
+
 pub(super) fn published_highlight(archive: &ShowArchive, transaction: &Path) -> bool {
     same_file(&archive.highlight, &transaction.join("highlight.mp4"))
 }
@@ -686,7 +782,7 @@ pub(super) fn finish(
     }
     place_in_room(root, arch, id, state.has_highlight)?;
     if state.trashed {
-        return Ok(());
+        return clean_retired_slots(arch, state);
     }
     // Holding this gate prevents another post-process job from claiming a split file
     // while it moves. Existing tasks get another chance when the archive is retried.
@@ -715,7 +811,8 @@ pub(super) fn finish(
         // The native move is atomic on this volume. The intent and original
         // locations were persisted before the staging bundle left this directory.
         state.trashed = true;
-        return atomic_json(&dir.join("ready.json"), state);
+        atomic_json(&dir.join("ready.json"), state)?;
+        return clean_retired_slots(arch, state);
     }
     fs::create_dir_all(&bag)?;
     if bag.canonicalize()? != bag {
@@ -763,7 +860,20 @@ pub(super) fn finish(
     atomic_json(&dir.join("ready.json"), state)?;
     move_to_trash(&bag)?;
     state.trashed = true;
-    atomic_json(&dir.join("ready.json"), state)
+    atomic_json(&dir.join("ready.json"), state)?;
+    clean_retired_slots(arch, state)
+}
+
+fn clean_retired_slots(archive: &ShowArchive, state: &Prepared) -> Result<()> {
+    if archive.directory.file_name().is_some_and(|name| name == ".str-day") {
+        let date = archive.directory.parent();
+        for slot in state.files.iter().filter_map(|file| file.parent())
+            .filter(|slot| slot != &archive.directory && slot.parent() == date)
+        {
+            remove_finished_directory(slot)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
